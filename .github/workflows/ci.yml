@@ -36,13 +36,16 @@ jobs:
           if-no-files-found: ignore
   audit:
     runs-on: ubuntu-latest
-    permissions:
-      contents: read
-      checks: write
+    timeout-minutes: 12
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
         with:
           persist-credentials: false
-      - uses: rustsec/audit-check@69366f33c96575abad1ee0dba8212993eecbe998
+      - uses: dtolnay/rust-toolchain@6c977a6ca4077a0ceb28ffbe03f59d46e9ac8772
         with:
-          token: ${{ secrets.GITHUB_TOKEN }}
+          toolchain: '1.93.1'
+      # Use the tool's lockfile; floating dependencies need newer Rust.
+      - run: >-
+          cargo install cargo-audit --version 0.22.1
+          --locked --no-default-features
+      - run: cargo audit
