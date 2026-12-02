@@ -59,7 +59,7 @@ pub struct Report {
     /// Directory the run's throwaway store lives in (also used for the
     /// isolation guard).
     pub run_dir: PathBuf,
-    /// Where this run's report files are written (`sim-report/<journey>-<seed>`).
+    /// Unique report directory under `sim-report/`.
     pub report_dir: PathBuf,
     /// Ship a copy of each data file into the bundle on failure.
     pub store: crate::store::Store,
@@ -70,13 +70,22 @@ pub struct Report {
 }
 
 impl Report {
-    /// Creates the report, wiping any previous run with the same name+seed so a
-    /// rerun never ships stale artifacts.
-    pub fn new(journey: &str, seed: u64, run_dir: PathBuf, store: crate::store::Store) -> Self {
-        let report_dir = PathBuf::from("sim-report").join(format!("{journey}-{seed}"));
-        let _ = fs::remove_dir_all(&report_dir);
-        let _ = fs::create_dir_all(report_dir.join("snapshots"));
-        Report {
+    /// Allocate a unique directory so concurrent runs and retries never delete
+    /// another report, even when they use the same journey and seed.
+    pub fn new(
+        journey: &str,
+        seed: u64,
+        run_dir: PathBuf,
+        store: crate::store::Store,
+    ) -> io::Result<Self> {
+        fs::create_dir_all("sim-report")?;
+        let safe_name = super::harness::safe_run_name(journey);
+        let temp = tempfile::Builder::new()
+            .prefix(&format!("{safe_name}-{seed}-"))
+            .tempdir_in("sim-report")?;
+        fs::create_dir(temp.path().join("snapshots"))?;
+        let report_dir = temp.keep();
+        Ok(Report {
             journey: journey.to_string(),
             seed,
             run_dir,
@@ -84,7 +93,7 @@ impl Report {
             store,
             events: Vec::new(),
             last_snapshot: None,
-        }
+        })
     }
 
     /// Computes the state digest of the run's store: snippets count + file sizes.
@@ -142,7 +151,7 @@ impl Report {
     }
 
     /// Writes the failure bundle: failure detail, the last snapshot, copies of
-    /// the data files (including any `.corrupt` backups), the seed, and the
+    /// the fixture data files, the seed, and the
     /// exact reproduction command.
     pub fn fail(&self, step: usize, message: &str) -> io::Result<()> {
         let dir = &self.report_dir;
@@ -177,19 +186,7 @@ impl Report {
         );
         copy_if_exists(&db, &dir.join("copyit.db"))?;
         copy_if_exists(&self.store.config_path, &dir.join("config.json"))?;
-        // Any `.corrupt` / `.corrupt.1` / `.corrupt.2` backups made by the app
-        // also ship, so the failure bundle includes every backup variant.
-        if let Some(parent) = self.store.snippets_path.parent() {
-            if let Ok(entries) = fs::read_dir(parent) {
-                for entry in entries.flatten() {
-                    if let Some(fname) = entry.file_name().to_str() {
-                        if fname.starts_with("snippets.json.corrupt") {
-                            copy_if_exists(&entry.path(), &dir.join(fname))?;
-                        }
-                    }
-                }
-            }
-        }
+        copy_if_exists(&self.store.snippets_path, &dir.join("snippets.json"))?;
         Ok(())
     }
 }

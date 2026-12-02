@@ -5,8 +5,8 @@
 //!
 //! Everything here is pure and returns `Result` — no `unwrap`, no panics, no I/O.
 //! The encrypted bytes and the KDF salt are transported as base64 strings so the
-//! data model (`VaultMeta` in `config.json`, `Protection` in `snippets.json`)
-//! stays plain JSON.
+//! data model (`VaultMeta` and `Protection`) is stored in SQLite text columns;
+//! the same values can be read from legacy JSON during migration.
 //!
 //! Security model: the derived key exists only while the state is `Unlocked` and
 //! is securely zeroized by `Drop` (and by `lock()`) using the `zeroize` crate.
@@ -28,7 +28,7 @@ use zeroize::Zeroize;
 /// an old build has to decode with the current one, or every unlock would fail.
 pub const CANARY_PLAINTEXT: &[u8] = b"copyit-vault-canary-v1";
 
-/// KDF salt length (16 random bytes, stored in `config.json`).
+/// KDF salt length (16 random bytes, stored in the SQLite app_config row).
 pub const SALT_LEN: usize = 16;
 /// Fresh per-encryption nonce length for XChaCha20.
 pub const NONCE_LEN: usize = 24;
@@ -59,6 +59,7 @@ pub enum VaultError {
     Decryption(String),
     /// Password is too short for vault creation.
     WeakPassword(String),
+    Randomness(String),
 }
 
 impl std::fmt::Display for VaultError {
@@ -69,16 +70,17 @@ impl std::fmt::Display for VaultError {
             VaultError::Encryption(e) => write!(f, "encryption failed ({e})"),
             VaultError::Decryption(e) => write!(f, "wrong password or damaged data ({e})"),
             VaultError::WeakPassword(msg) => write!(f, "{msg}"),
+            VaultError::Randomness(e) => write!(f, "secure randomness unavailable ({e})"),
         }
     }
 }
 
 impl std::error::Error for VaultError {}
 
-/// Vault metadata persisted in `config.json` under the `vault` key. Holds exactly
+/// Vault metadata persisted in the SQLite `app_config` row. Holds exactly
 /// what unlocking needs (the KDF salt) and nothing that reveals the password: the
 /// canary is just ciphertext of a fixed known string.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VaultMeta {
     /// Base64-encoded 16-byte Argon2id salt.
     pub salt: String,
@@ -164,11 +166,12 @@ impl Default for VaultState {
     }
 }
 
-/// Fills a `len`-byte buffer with cryptographically secure random bytes. OsRng's
-/// fill is infallible; the Result wrapper keeps every vault call fallible by shape.
+/// Fills a buffer with cryptographically secure random bytes; OS failures are surfaced.
 fn random_bytes<const N: usize>() -> Result<[u8; N], VaultError> {
     let mut buf = [0u8; N];
-    rand::rngs::OsRng.fill_bytes(&mut buf);
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut buf)
+        .map_err(|e| VaultError::Randomness(e.to_string()))?;
     Ok(buf)
 }
 
@@ -178,11 +181,18 @@ pub fn derive_key(password: &str, salt: &[u8]) -> Result<[u8; KEY_LEN], VaultErr
     let params =
         Params::new(19 * 1024, 2, 1, None).map_err(|e| VaultError::KeyDerivation(e.to_string()))?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut out = [0u8; KEY_LEN];
-    argon
-        .hash_password_into(password.as_bytes(), salt, &mut out)
+    // Argon2's convenience method allocates but does not wipe its workspace.
+    let block_count = argon.params().block_count();
+    let mut memory = zeroize::Zeroizing::new(Vec::new());
+    memory
+        .try_reserve_exact(block_count)
         .map_err(|e| VaultError::KeyDerivation(e.to_string()))?;
-    Ok(out)
+    memory.resize(block_count, argon2::Block::default());
+    let mut out = zeroize::Zeroizing::new([0u8; KEY_LEN]);
+    argon
+        .hash_password_into_with_memory(password.as_bytes(), salt, &mut *out, memory.as_mut_slice())
+        .map_err(|e| VaultError::KeyDerivation(e.to_string()))?;
+    Ok(*out)
 }
 
 /// Encrypts `plaintext` under `key` with a fresh random nonce. Returns
@@ -267,13 +277,13 @@ pub fn masked_preview(hint: &str) -> String {
 /// the encrypted canary. Returns the `VaultMeta` to persist in `config.json` and
 /// the key to keep in memory.
 pub fn create_vault(password: &str) -> Result<(VaultMeta, [u8; KEY_LEN]), VaultError> {
-    if password.len() < MIN_VAULT_PASSWORD_LEN {
+    if password.chars().count() < MIN_VAULT_PASSWORD_LEN {
         return Err(VaultError::WeakPassword(format!(
             "Password must be at least {MIN_VAULT_PASSWORD_LEN} characters"
         )));
     }
     let salt = random_bytes::<SALT_LEN>()?;
-    let key = derive_key(password, &salt)?;
+    let key = zeroize::Zeroizing::new(derive_key(password, &salt)?);
     let (nonce, canary) = encrypt(&key, CANARY_PLAINTEXT)?;
     Ok((
         VaultMeta {
@@ -281,7 +291,7 @@ pub fn create_vault(password: &str) -> Result<(VaultMeta, [u8; KEY_LEN]), VaultE
             nonce,
             canary,
         },
-        key,
+        *key,
     ))
 }
 
@@ -290,14 +300,14 @@ pub fn create_vault(password: &str) -> Result<(VaultMeta, [u8; KEY_LEN]), VaultE
 /// the password is wrong (or the metadata is corrupt) and yields an error.
 pub fn verify_password(password: &str, meta: &VaultMeta) -> Result<[u8; KEY_LEN], VaultError> {
     let salt = decode(&meta.salt)?;
-    let key = derive_key(password, &salt)?;
-    let plaintext = decrypt(&key, &meta.nonce, &meta.canary)?;
+    let key = zeroize::Zeroizing::new(derive_key(password, &salt)?);
+    let plaintext = zeroize::Zeroizing::new(decrypt(&key, &meta.nonce, &meta.canary)?);
     if plaintext.as_slice() != CANARY_PLAINTEXT {
         return Err(VaultError::Decryption(
             "canary decrypted to unexpected plaintext".to_string(),
         ));
     }
-    Ok(key)
+    Ok(*key)
 }
 
 fn encode(bytes: &[u8]) -> String {

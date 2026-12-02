@@ -5,19 +5,19 @@ use crate::editor::{self, Editor, EditorResult};
 use crate::grid;
 use crate::model::Snippet;
 use crate::storage::{self, Config};
-use crate::store::{LegacyMigration, MigrationOutcome, Store};
+use crate::store::Store;
 use crate::theme::Theme;
 use crate::vault::{self, VaultMeta, VaultState};
 use eframe::egui;
+#[cfg(test)]
 use std::collections::HashSet;
-use std::path::Path;
 use std::sync::mpsc;
 use zeroize::Zeroize;
 
-/// Prefix of the banner message for a failed `snippets.json` write. Shared so a later
+/// Prefix of the banner message for a failed SQLite snippet write. Shared so a later
 /// successful snippet save can retire exactly its own error and nothing else.
 const SNIPPETS_SAVE_ERROR: &str = "Couldn't save snippets";
-/// Prefix of the banner message for a failed `config.json` write.
+/// Prefix of the banner message for a failed SQLite settings write.
 const CONFIG_SAVE_ERROR: &str = "Couldn't save settings";
 /// Red used for the warning banner and the delete-confirmation button.
 const WARNING_COLOR: egui::Color32 = egui::Color32::from_rgb(0xef, 0x44, 0x44);
@@ -37,6 +37,7 @@ const CLIPBOARD_SECURITY_WINDOW_SECS: f64 = clipboard::SECURITY_WINDOW_SECS;
 struct Derived {
     title_lower: String,
     category_lower: String,
+    description_lower: String,
     body_lower: String,
     preview: String,
 }
@@ -61,6 +62,7 @@ impl Derived {
         Derived {
             title_lower: s.title.to_lowercase(),
             category_lower: s.category.to_lowercase(),
+            description_lower: s.description.to_lowercase(),
             body_lower,
             preview,
         }
@@ -69,6 +71,7 @@ impl Derived {
     /// True when the snippet matches an already-lowercased, already-trimmed query.
     fn matches(&self, query_lower: &str) -> bool {
         self.title_lower.contains(query_lower)
+            || self.description_lower.contains(query_lower)
             || self.body_lower.contains(query_lower)
             || self.category_lower.contains(query_lower)
     }
@@ -128,10 +131,7 @@ pub struct CopyIt {
     vault_work: Option<VaultWork>,
     vault_work_gen: u64,
     theme_raw: Option<String>, // Preserves original theme string when parse fails
-    /// Set when a corrupt snippets/config file could not be backed up; the original
-    /// bytes are never overwritten for that file for the rest of the process.
-    refuse_snippets_overwrite: bool,
-    refuse_config_overwrite: bool,
+    startup_error: Option<String>,
     /// Clipboard backend (Sim in tests; Windows backend in production). The only
     /// retained state for a protected copy is its scheduled clear deadline + the
     /// clipboard sequence token captured at copy time (never the plaintext).
@@ -156,8 +156,8 @@ enum VaultWorkKind {
 }
 
 enum VaultWorkOutput {
-    Unlocked([u8; 32]),
-    Created(VaultMeta, [u8; 32]),
+    Unlocked(zeroize::Zeroizing<[u8; 32]>),
+    Created(VaultMeta, zeroize::Zeroizing<[u8; 32]>),
 }
 
 struct VaultWork {
@@ -174,7 +174,8 @@ fn spawn_vault_unlock(
     let (tx, rx) = mpsc::channel();
     let work = move || {
         let mut pw = password;
-        let res = vault::verify_password(&pw, &meta).map(VaultWorkOutput::Unlocked);
+        let res = vault::verify_password(&pw, &meta)
+            .map(|key| VaultWorkOutput::Unlocked(zeroize::Zeroizing::new(key)));
         pw.zeroize();
         let _ = tx.send(res);
     };
@@ -193,7 +194,8 @@ fn spawn_vault_create(
     let (tx, rx) = mpsc::channel();
     let work = move || {
         let mut pw = password;
-        let res = vault::create_vault(&pw).map(|(meta, key)| VaultWorkOutput::Created(meta, key));
+        let res = vault::create_vault(&pw)
+            .map(|(meta, key)| VaultWorkOutput::Created(meta, zeroize::Zeroizing::new(key)));
         pw.zeroize();
         let _ = tx.send(res);
     };
@@ -258,6 +260,13 @@ struct VaultPrompt {
     pending: Option<PendingVaultAction>,
 }
 
+impl Drop for VaultPrompt {
+    fn drop(&mut self) {
+        self.password.zeroize();
+        self.confirm.zeroize();
+    }
+}
+
 impl VaultPrompt {
     fn unlock_for(pending: PendingVaultAction) -> Self {
         VaultPrompt {
@@ -299,185 +308,79 @@ struct CardWidgets {
     edit: egui::Response,   // Response from the Edit button; checked for clicks
 }
 
-/// Returns the error used when a corrupt data file could not be moved aside. Keeping the
-/// original bytes in place is safer than letting a later automatic save replace the only
-/// remaining copy of the user's data.
-fn refuse_overwrite_error(filename: &str) -> std::io::Error {
-    std::io::Error::other(format!(
-        "{filename} is corrupt and could not be backed up; copy it elsewhere before making changes"
-    ))
-}
-
-/// Builds the banner text for a data file that exists but couldn't be parsed, moving the
-/// original aside first so it is never silently replaced by the seeded defaults.
-/// Returns the banner text and whether the backup rename succeeded. When it fails
-/// (e.g. the file is locked), the caller must NOT overwrite the corrupt file with
-/// defaults — it is the only remaining copy of the user's data.
-fn describe_corrupt_file(path: &std::path::Path, filename: &str, error: &str) -> (String, bool) {
-    match storage::backup_corrupt(path) {
-        Ok(backup) => (
-            format!(
-                "{filename} couldn't be read ({error}). It was kept as {} and the default library was loaded.",
-                backup.display()
-            ),
-            true,
-        ),
-        Err(e) => (
-            format!(
-                "{filename} couldn't be read ({error}) and couldn't be backed up ({e}). \
-                 The file was left in place — copy it elsewhere before making changes."
-            ),
-            false,
-        ),
-    }
-}
-
 impl CopyIt {
     /// Creates a new CopyIt instance on app launch: opens the real store, runs
     /// the one-time legacy migration, then constructs the app via
     /// [`Self::from_store`].
     pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let (store, init_error) = Store::open_initialized();
-        let migration = store.migrate_legacy();
-        let mut app = Self::from_store(store, &cc.egui_ctx);
-        app.note_startup_problems(init_error.as_ref(), &migration);
-        let lock_path = app
-            .store
-            .snippets_path
-            .parent()
-            .unwrap()
-            .join(".copyit.lock");
-        #[allow(clippy::suspicious_open_options)] // lock file: no truncate needed
-        match std::fs::OpenOptions::new()
-            .write(true)
-            .create(true)
-            .open(&lock_path)
-        {
-            Ok(file) => {
-                if file.try_lock().is_err() {
-                    eprintln!("CopyIt is already running (another instance holds the lock).");
-                    std::process::exit(1);
+        let (dir, init_error) = storage::ensure_data_dir();
+        let store = Store::at(dir.clone());
+        let exe = std::env::current_exe().ok();
+        let fallback = exe
+            .as_deref()
+            .and_then(std::path::Path::parent)
+            .filter(|p| *p != dir);
+        let mut instance_lock = None;
+        let snapshot = (|| -> std::io::Result<_> {
+            if let Some(e) = init_error {
+                return Err(e);
+            }
+            let file = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .open(dir.join(".copyit.lock"))?;
+            file.try_lock().map_err(|e| match e {
+                std::fs::TryLockError::WouldBlock => {
+                    std::io::Error::other("CopyIt is already open. Close the other window first.")
                 }
-                app._instance_lock = Some(file);
-            }
-            Err(e) => {
-                eprintln!("Could not create instance lock: {e}");
-            }
-        }
+                std::fs::TryLockError::Error(e) => e,
+            })?;
+            instance_lock = Some(file);
+            store.initialize(fallback)
+        })();
+        let mut app = Self::from_snapshot(store, &cc.egui_ctx, snapshot);
+        app._instance_lock = instance_lock;
+        app.clipboard = clipboard::for_window(cc);
         app
     }
 
-    /// Records startup-level storage problems in the warning banner: failure to
-    /// create the stable data directory, and legacy files that exist but could
-    /// not be migrated. Without this, a failed migration would look exactly like
-    /// a clean first launch while the user's real library sits unmigrated.
-    /// Called only from `new` — the simulation harness never touches real paths.
-    fn note_startup_problems(
-        &mut self,
-        init_error: Option<&std::io::Error>,
-        migration: &LegacyMigration,
-    ) {
-        if let Some(e) = init_error {
-            let dir = self.store.snippets_path.parent().unwrap_or(Path::new("."));
-            self.save_error.push(format!(
-                "Couldn't create the data folder {}: {e}. Settings and snippets can't be saved.",
-                dir.display()
-            ));
-        }
-        for (filename, outcome) in [
-            ("snippets.json", &migration.snippets),
-            ("config.json", &migration.config),
-        ] {
-            if let MigrationOutcome::Blocked { source, reason } = outcome {
-                self.save_error.push(format!(
-                    "A previous {filename} was found at {} but couldn't be brought into the \
-                     data folder ({reason}). It was left untouched — copy it into the data \
-                     folder manually, then restart CopyIt.",
-                    source.display()
-                ));
-            }
-        }
+    /// Tests and simulations use only explicit fixture directories.
+    #[cfg(any(test, feature = "sim"))]
+    pub fn from_store(store: Store, ctx: &egui::Context) -> Self {
+        let snapshot = store.initialize(None);
+        Self::from_snapshot(store, ctx, snapshot)
     }
 
-    /// Constructs a fully initialized app from an explicit store, shared by
-    /// `new` (production), the tests, and the simulation harness. Loads snippets
-    /// and config from disk, seeds defaults if `snippets.json` doesn't exist,
-    /// sanitizes categories, deduplicates snippet ids, and applies the saved
-    /// theme to `ctx`. A corrupt data file is moved aside and reported in the
-    /// banner; when the backup rename fails, the corrupt file is left in place
-    /// and the seeded defaults are *not* written over it, so the user's data is
-    /// not destroyed. Reports any file I/O errors in save_error for display in
-    /// the UI. Unlike `new`, it never runs legacy migration — that is `new`'s
-    /// job, and the harness must not touch legacy locations.
-    pub fn from_store(store: Store, ctx: &egui::Context) -> Self {
-        let mut save_error: Vec<String> = Vec::new();
-
-        // A file that exists but doesn't parse is *not* a first launch: preserve it
-        // before the seeded defaults claim its name, and tell the user where it went.
-        // `seeded` is true only when writing the defaults over the file is safe — the
-        // file was missing, or its corrupt copy was successfully moved aside. If the
-        // backup rename fails, the corrupt file stays on disk untouched.
-        let (mut snippets, seeded, refuse_snippets_overwrite) = match store.load_snippets() {
-            storage::Load::Loaded(snippets) => (snippets, false, false),
-            storage::Load::Missing => (crate::seed::defaults(), true, false),
-            storage::Load::Corrupt(e) => {
-                let (note, backed_up) =
-                    describe_corrupt_file(&store.snippets_path, "snippets.json", &e);
-                save_error.push(note);
-                (crate::seed::defaults(), backed_up, !backed_up)
-            }
+    fn from_snapshot(
+        store: Store,
+        ctx: &egui::Context,
+        snapshot: std::io::Result<crate::store::Snapshot>,
+    ) -> Self {
+        let (mut snippets, mut config, save_error, startup_error) = match snapshot {
+            Ok(snapshot) => (snapshot.snippets, snapshot.config, snapshot.notices, None),
+            Err(e) => (
+                Vec::new(),
+                Config::default(),
+                Vec::new(),
+                Some(format!("{}: {e}", store.db_path().display())),
+            ),
         };
         for s in &mut snippets {
             s.category = storage::canonical_category(&s.category);
         }
-
-        // Snippet ids come from hand-editable JSON. Deduplicate them: keep the first
-        // occurrence of each id and reassign a fresh id to later duplicates, so a
-        // duplicate id can't make Delete (`retain(|s| s.id != id)`) remove every copy
-        // at once.
-        dedup_snippet_ids(&mut snippets);
-
-        // Load the user config, remembering whether it's safe to overwrite the on-disk
-        // file later (it was missing, or its corrupt copy was moved aside) and what the
-        // loaded categories were, verbatim, so a save happens only when the canonical
-        // config actually differs from what's on disk.
-        let mut loaded_categories: Option<Vec<String>> = None;
-        let (mut config, config_write_ok, refuse_config_overwrite) = match store.load_config() {
-            storage::Load::Loaded(config) => {
-                loaded_categories = Some(config.categories.clone());
-                (config, false, false)
-            }
-            storage::Load::Missing => (Config::from_snippets(&snippets), true, false),
-            storage::Load::Corrupt(e) => {
-                let (note, backed_up) =
-                    describe_corrupt_file(&store.config_path, "config.json", &e);
-                // When both data files are corrupt, surface both notices: the config
-                // was moved aside too, and the user needs to know where it went.
-                save_error.push(note);
-                (Config::from_snippets(&snippets), backed_up, !backed_up)
-            }
-        };
-        // Hand-edited or pre-fix config can carry non-canonical category names ("all",
-        // near-duplicates differing only in whitespace or case): sanitize them so no
-        // dropdown entry collides with the reserved "All" filter sentinel. The save
-        // below persists the sanitized list when it differs from what was loaded.
-        config.categories = sanitize_categories(&config.categories);
+        config.categories = storage::sanitize_categories(&config.categories);
         config.add_categories(snippets.iter().map(|s| s.category.as_str()));
-
-        // Persist the config only when it's safe to overwrite the on-disk file and the
-        // canonical config differs from what was loaded. Writing a freshly derived
-        // config over a corrupt original that couldn't be backed up would destroy the
-        // only copy of the user's settings.
-        let config_changed =
-            matches!(&loaded_categories, Some(loaded) if *loaded != config.categories);
-        if config_write_ok || config_changed {
-            if let Err(e) = store.save_config(&config) {
-                save_error.push(format!("{CONFIG_SAVE_ERROR}: {e}"));
+        for s in &mut snippets {
+            if let Some(category) = config
+                .categories
+                .iter()
+                .find(|c| storage::same_category(c, &s.category))
+            {
+                s.category.clone_from(category);
             }
         }
-
-        // After loading snippets, sweep any stale temp files from a previous crashed write.
-        storage::sweep_stale_tmp(store.snippets_path.parent().unwrap());
 
         let theme_raw = if config.theme.is_empty() {
             None
@@ -495,12 +398,6 @@ impl CopyIt {
         // saturated id space, so a hand-edited `id == u64::MAX` can't wrap the
         // new-snippet counter to 0 and collide with an existing id.
         let next_id = next_snippet_id(&snippets);
-        if seeded {
-            if let Err(e) = store.save_snippets(&snippets) {
-                save_error.push(format!("{SNIPPETS_SAVE_ERROR}: {e}"));
-            }
-        }
-
         let derived = snippets.iter().map(Derived::new).collect();
         let any_protected = snippets.iter().any(|s| s.protection.is_some());
 
@@ -531,8 +428,7 @@ impl CopyIt {
             theme_raw,
             clipboard: clipboard::platform_default(),
             protected_copy: None,
-            refuse_snippets_overwrite,
-            refuse_config_overwrite,
+            startup_error,
             _instance_lock: None,
         }
     }
@@ -610,14 +506,12 @@ impl CopyIt {
         self.filter.valid = true;
     }
 
-    /// Persists the full snippet library to snippets.json in the stable data directory.
+    /// Persists the full snippet library to the canonical SQLite database in the stable data directory.
     /// Updates save_error if an I/O error occurs; the error is shown in the top bar.
-    /// If a corrupt snippets.json could not be backed up, never writes over the only
-    /// remaining original: refuse and surface the recovery error instead.
+    /// If a corrupt legacy snippets.json could not be backed up, never writes over the
+    /// only remaining original: refuse and surface the recovery error instead.
     fn save_snippets(&mut self) {
-        if self.refuse_snippets_overwrite {
-            let e = refuse_overwrite_error("snippets.json");
-            self.push_save_error_once(format!("{SNIPPETS_SAVE_ERROR}: {e}"));
+        if self.startup_error.is_some() {
             return;
         }
         match self.store.save_snippets(&self.snippets) {
@@ -626,23 +520,14 @@ impl CopyIt {
         }
     }
 
-    /// Persists the config (categories and theme selection) to config.json.
-    /// Separated from snippets.json so snippet data stays backward-compatible.
+    /// Persists the config (categories, theme selection, and vault metadata) to
+    /// the canonical SQLite database.
     /// Returns an error if the write fails; the caller decides how to surface it.
-    /// If a corrupt config.json could not be backed up, never writes over the only
-    /// remaining original: refuse and surface the recovery error instead.
+    /// If a corrupt legacy config.json could not be backed up, never writes over
+    /// the only remaining original: refuse and surface the recovery error instead.
     fn save_config(&mut self) -> std::io::Result<()> {
-        if self.refuse_config_overwrite {
-            let e = refuse_overwrite_error("config.json");
-            self.push_save_error_once(format!("{CONFIG_SAVE_ERROR}: {e}"));
-            return Err(e);
-        }
-        if self.vault_meta.is_none() {
-            if let storage::Load::Loaded(disk_config) = self.store.load_config() {
-                if disk_config.vault.is_some() {
-                    self.vault_meta = disk_config.vault;
-                }
-            }
+        if self.startup_error.is_some() {
+            return Err(std::io::Error::other("library is unavailable"));
         }
         let theme_str = if let Some(ref raw) = self.theme_raw {
             if raw.parse::<Theme>().is_err() {
@@ -658,9 +543,12 @@ impl CopyIt {
             theme: theme_str,
             vault: self.vault_meta.clone(),
         };
-        self.store.save_config(&config)?;
-        self.clear_save_error(CONFIG_SAVE_ERROR);
-        Ok(())
+        let result = self.store.save_config(&config);
+        match &result {
+            Ok(()) => self.clear_save_error(CONFIG_SAVE_ERROR),
+            Err(e) => self.push_save_error_once(format!("{CONFIG_SAVE_ERROR}: {e}")),
+        }
+        result
     }
 
     /// Retires the warning banner only when it is reporting a failure of the kind that
@@ -754,10 +642,12 @@ impl CopyIt {
             None
         };
         let will_protect = protection.is_some();
+        let description = std::mem::take(&mut ed.description);
 
         if let Some(id) = ed.id {
             if let Some(s) = self.snippets.iter_mut().find(|s| s.id == id) {
                 s.title = title;
+                s.description = description;
                 s.category = category;
                 s.protection = protection;
                 if will_protect {
@@ -789,7 +679,7 @@ impl CopyIt {
             self.snippets.push(Snippet {
                 id,
                 title,
-                description: String::new(),
+                description,
                 category,
                 body,
                 protection,
@@ -834,7 +724,7 @@ impl CopyIt {
             return;
         };
         let is_protected = s.protection.is_some();
-        let text = match &s.protection {
+        let mut text = match &s.protection {
             None => s.body.clone(),
             Some(p) => {
                 let Some(key) = self.vault.key() else {
@@ -860,33 +750,35 @@ impl CopyIt {
         // unprotected copies keep egui's normal persistent clipboard behavior.
         let use_backend = is_protected || cfg!(test) || cfg!(feature = "sim");
         if use_backend {
-            match self.clipboard.set_text(&text) {
-                Ok(()) => {
+            let result = self.clipboard.set_text(&text);
+            if is_protected {
+                text.zeroize();
+            }
+            match result {
+                Ok(sequence) => {
+                    self.clear_save_error("Couldn't place");
                     self.copied = Some((id, now));
-                    if is_protected {
-                        let sequence = self.clipboard.sequence().unwrap_or(0);
-                        self.protected_copy = Some(ProtectedCopyGuard {
-                            expires_at: now + CLIPBOARD_SECURITY_WINDOW_SECS,
-                            sequence,
-                        });
-                        ctx.request_repaint_after(std::time::Duration::from_secs_f64(
-                            CLIPBOARD_SECURITY_WINDOW_SECS,
-                        ));
-                    } else {
-                        ctx.request_repaint_after(std::time::Duration::from_millis(1300));
+                    ctx.request_repaint();
+                    self.protected_copy =
+                        sequence
+                            .filter(|_| is_protected)
+                            .map(|sequence| ProtectedCopyGuard {
+                                expires_at: now + CLIPBOARD_SECURITY_WINDOW_SECS,
+                                sequence,
+                            });
+                    if is_protected && sequence.is_none() {
+                        self.push_save_error_once("Copied, but automatic clipboard clearing is unavailable. Replace the clipboard content when finished.".into());
                     }
                 }
-                Err(e) => {
-                    self.push_save_error_once(format!(
-                        "Couldn't place the protected copy on the clipboard ({e}). Copy it manually if needed."
-                    ));
-                    return;
-                }
+                Err(e) => self.push_save_error_once(format!(
+                    "Couldn't place the {}copy on the clipboard ({e}). Try again.",
+                    if is_protected { "protected " } else { "" }
+                )),
             }
         } else {
             ctx.output_mut(|o| o.copied_text = text);
             self.copied = Some((id, now));
-            ctx.request_repaint_after(std::time::Duration::from_millis(1300));
+            ctx.request_repaint();
         }
     }
 
@@ -897,11 +789,8 @@ impl CopyIt {
         let Some(guard) = self.protected_copy else {
             return;
         };
-        if now >= guard.expires_at {
-            let guard = self.protected_copy.take().unwrap();
-            if self.clipboard.sequence() == Some(guard.sequence) {
-                let _ = self.clipboard.clear();
-            }
+        if now >= guard.expires_at && self.clipboard.clear_if_current(guard.sequence).is_ok() {
+            self.protected_copy = None;
         }
     }
 
@@ -909,11 +798,10 @@ impl CopyIt {
     /// immediately, so a locked vault never leaves secrets on the clipboard.
     fn lock_vault(&mut self) {
         self.vault.lock();
-        if let Some(guard) = self.protected_copy.take() {
-            if self.clipboard.sequence() == Some(guard.sequence) {
-                let _ = self.clipboard.clear();
-            }
+        if let Some(guard) = self.protected_copy.as_mut() {
+            guard.expires_at = 0.0;
         }
+        self.tick_clipboard(0.0);
     }
 
     /// Opens the editor on a snippet. Protected snippets are decrypted first so the
@@ -936,9 +824,9 @@ impl CopyIt {
                 };
                 match vault::decrypt_body(key, p) {
                     Ok(plaintext) => {
-                        let mut copy = s.clone();
-                        copy.body = plaintext;
-                        Editor::from_snippet(&copy, &self.categories)
+                        let mut ed = Editor::from_snippet(s, &self.categories);
+                        ed.body = plaintext;
+                        ed
                     }
                     Err(e) => {
                         self.save_error.push(format!(
@@ -957,7 +845,7 @@ impl CopyIt {
     /// the action pending; everything else acts immediately. The gating predicate is
     /// `editor::card_action_requires_vault` (pure, unit-tested).
     fn dispatch_action(&mut self, action: Action, ctx: &egui::Context, now: f64) {
-        if self.vault_prompt.is_some() {
+        if self.editor.is_some() || self.vault_prompt.is_some() {
             return;
         }
         match action {
@@ -1001,7 +889,7 @@ impl CopyIt {
     }
 
     /// Creates the vault from a validated password: derives the key, keeps the
-    /// metadata in memory, and persists `config.json` atomically. Returns an error
+    /// metadata in memory, and persists the SQLite config transactionally. Returns an error
     /// (and rolls the in-memory state back) if the config write fails — protecting a
     /// card under a vault that would vanish on relaunch would destroy the secret.
     #[allow(dead_code)]
@@ -1041,7 +929,7 @@ impl CopyIt {
                     prompt.error = Some("Password can't be empty".to_string());
                     return Some(prompt);
                 }
-                if prompt.password.len() < vault::MIN_VAULT_PASSWORD_LEN {
+                if prompt.password.chars().count() < vault::MIN_VAULT_PASSWORD_LEN {
                     prompt.error = Some(format!(
                         "Password must be at least {} characters",
                         vault::MIN_VAULT_PASSWORD_LEN
@@ -1053,7 +941,8 @@ impl CopyIt {
                     return Some(prompt);
                 }
                 let pending = prompt.pending.take();
-                let pw = prompt.password.clone();
+                let pw = std::mem::take(&mut prompt.password);
+                prompt.confirm.zeroize();
                 let gen = self.vault_work_gen.wrapping_add(1);
                 self.vault_work_gen = gen;
                 let rx = spawn_vault_create(pw);
@@ -1076,7 +965,7 @@ impl CopyIt {
                     return Some(prompt);
                 };
                 let pending = prompt.pending.take();
-                let pw = prompt.password.clone();
+                let pw = std::mem::take(&mut prompt.password);
                 let gen = self.vault_work_gen.wrapping_add(1);
                 self.vault_work_gen = gen;
                 let rx = spawn_vault_unlock(pw, meta);
@@ -1098,10 +987,10 @@ impl CopyIt {
     /// pending action or leaves the vault unlocked; persistence failures on create
     /// roll back in-memory key/meta. Requests a repaint while work is outstanding.
     fn poll_vault_work(&mut self, ctx: &egui::Context, now: f64) {
-        let gen = match &self.vault_work {
-            Some(w) => w.gen,
-            None => return,
-        };
+        if self.vault_work.is_none() {
+            return;
+        }
+        let gen = self.vault_work_gen;
         // Stale/canceled: the prompt was closed (user hit Cancel/close). Discard
         // the pending action but still need to wait for the worker to finish so we
         // don't leak a thread; we keep polling until the channel delivers, then
@@ -1125,7 +1014,7 @@ impl CopyIt {
                 match (work.kind, output) {
                     (VaultWorkKind::Create, VaultWorkOutput::Created(meta, key)) => {
                         self.vault_meta = Some(meta);
-                        self.vault.unlock_with_key(key);
+                        self.vault.unlock_with_key(*key);
                         if let Err(e) = self.save_config() {
                             self.vault_meta = None;
                             self.vault.lock();
@@ -1146,7 +1035,7 @@ impl CopyIt {
                         }
                     }
                     (VaultWorkKind::Unlock, VaultWorkOutput::Unlocked(key)) => {
-                        self.vault.unlock_with_key(key);
+                        self.vault.unlock_with_key(*key);
                         let pending = work.pending;
                         self.vault_prompt = None;
                         if let Some(p) = pending {
@@ -1185,10 +1074,16 @@ impl CopyIt {
                 ctx.request_repaint();
             }
             Err(mpsc::TryRecvError::Empty) => {
-                ctx.request_repaint();
+                ctx.request_repaint_after(std::time::Duration::from_millis(33));
             }
             Err(mpsc::TryRecvError::Disconnected) => {
-                self.vault_work = None;
+                let work = self.vault_work.take().unwrap();
+                if work.gen == gen {
+                    if let Some(p) = self.vault_prompt.as_mut() {
+                        p.error = Some("Vault operation was interrupted. Try again.".into());
+                        p.pending = work.pending;
+                    }
+                }
                 ctx.request_repaint();
             }
         }
@@ -1258,6 +1153,9 @@ impl CopyIt {
         };
         let target_abs = target_abs.min(self.snippets.len());
         self.snippets.insert(target_abs, snippet);
+        if target_abs == origin_index {
+            return;
+        }
         if origin_index < self.derived.len() {
             let d = self.derived.remove(origin_index);
             let insert_at = target_abs.min(self.derived.len());
@@ -1272,7 +1170,7 @@ impl CopyIt {
     /// (color-coded), preview text (collapsed to single line), and action buttons (Copy, Edit).
     /// The Copy button shows a "Copied" confirmation checkmark for 1.2 seconds after the user clicks it.
     /// If is_dragged is true, the card is faded out (40% opacity) to provide clear visual feedback that
-    /// it is being dragged. The card is 300x168 pixels plus 20px frame padding on each side.
+    /// it is being dragged. Dimensions are shared with the grid's hit-testing.
     /// Returns the frame rect and button responses for subsequent drag/click detection and action dispatch.
     /// Actions are added to the actions vector (deferred processing) rather than handled immediately.
     fn card(
@@ -1324,8 +1222,24 @@ impl CopyIt {
                                 .copied
                                 .is_some_and(|(cid, t)| cid == s.id && now - t < 1.2);
                             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                                let resp =
-                                    ui.button(if recently { "\u{2714} Copied" } else { "Copy" });
+                                let resp = ui.add(
+                                    egui::Button::new(if recently {
+                                        "\u{2714} Copied"
+                                    } else {
+                                        "Copy"
+                                    })
+                                    .min_size(egui::vec2(70.0, 22.0)),
+                                );
+                                resp.widget_info(|| {
+                                    egui::WidgetInfo::labeled(
+                                        egui::WidgetType::Button,
+                                        format!(
+                                            "{} {}",
+                                            if recently { "Copied" } else { "Copy" },
+                                            s.title
+                                        ),
+                                    )
+                                });
                                 if resp.clicked() {
                                     actions.push(Action::Copy(s.id));
                                 }
@@ -1337,11 +1251,8 @@ impl CopyIt {
                                                 egui::RichText::new(&s.title).strong().size(15.0),
                                             )
                                             .truncate(true),
-                                        );
-                                        if s.protection.is_some() {
-                                            ui.add_space(4.0);
-                                            protected_chip(ui);
-                                        }
+                                        )
+                                        .on_hover_text(&s.title);
                                     },
                                 );
                                 resp
@@ -1350,35 +1261,40 @@ impl CopyIt {
                         })
                         .inner;
 
-                    // Category badge
-                    let badge_text = if ui.visuals().dark_mode {
-                        egui::Color32::WHITE
-                    } else {
-                        egui::Color32::BLACK
-                    };
-                    egui::Frame::none()
-                        .fill(category_color(&s.category))
-                        .rounding(egui::Rounding::same(4.0))
-                        .inner_margin(egui::Margin::symmetric(6.0, 2.0))
-                        .show(ui, |ui| {
-                            ui.label(egui::RichText::new(&s.category).small().color(badge_text));
-                        });
+                    ui.horizontal(|ui| {
+                        if s.protection.is_some() {
+                            badge(ui, "PROTECTED", egui::Color32::from_rgb(0xa9, 0x7b, 0x00));
+                            ui.add_space(6.0);
+                        }
+                        badge(ui, &s.category, category_color(&s.category));
+                    });
 
                     ui.add_space(6.0);
 
                     // Preview + Edit pinned to the bottom
                     let edit_resp = ui
                         .with_layout(egui::Layout::bottom_up(egui::Align::LEFT), |ui| {
-                            let resp = ui.small_button("Edit");
+                            let resp =
+                                ui.add(egui::Button::new("Edit").min_size(egui::vec2(45.0, 22.0)));
+                            resp.widget_info(|| {
+                                egui::WidgetInfo::labeled(
+                                    egui::WidgetType::Button,
+                                    format!("Edit {}", s.title),
+                                )
+                            });
                             if resp.clicked() {
                                 actions.push(Action::Edit(s.id));
                             }
                             ui.add_space(4.0);
                             ui.with_layout(egui::Layout::top_down(egui::Align::LEFT), |ui| {
-                                ui.add(
-                                    egui::Label::new(egui::RichText::new(preview).weak())
-                                        .truncate(true),
+                                let mut preview = egui::text::LayoutJob::simple(
+                                    preview.to_owned(),
+                                    egui::TextStyle::Body.resolve(ui.style()),
+                                    ui.visuals().text_color(),
+                                    ui.available_width(),
                                 );
+                                preview.wrap.max_rows = 3;
+                                ui.add(egui::Label::new(preview).wrap(true));
                             });
                             resp
                         })
@@ -1517,7 +1433,9 @@ impl CopyIt {
                                     *hover_cursor = Some(egui::CursorIcon::Grab);
                                 }
 
-                                ui.add_space(grid::CARD_SPACING);
+                                if row_offset + 1 < row.len() {
+                                    ui.add_space(grid::CARD_SPACING);
+                                }
                             }
                         });
                     });
@@ -1542,9 +1460,25 @@ impl eframe::App for CopyIt {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.ui(ctx);
     }
+
+    fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
+        self.lock_vault();
+    }
 }
 
 impl CopyIt {
+    #[cfg(any(test, feature = "sim"))]
+    pub(crate) fn lock_clipboard_for_sim(&mut self) {
+        self.lock_vault();
+    }
+
+    #[cfg(any(test, feature = "sim"))]
+    pub(crate) fn sim_contains_open_secret(&self) -> bool {
+        self.editor
+            .as_ref()
+            .is_some_and(|ed| ed.protect || ed.was_protected)
+    }
+
     /// Renders the entire UI once per frame against a bare `egui::Context`:
     ///   the top bar (search, category filter, theme selector, new button),
     ///   the responsive grid of snippet cards, and the editor modal if open.
@@ -1553,53 +1487,108 @@ impl CopyIt {
     /// switching. eframe's `update` delegates here, and the simulation harness
     /// drives this same function headlessly through `egui::Context::run`.
     pub fn ui(&mut self, ctx: &egui::Context) {
+        if let Some(error) = &self.startup_error {
+            egui::CentralPanel::default().show(ctx, |ui| {
+                ui.heading("Couldn't open the library");
+                ui.label(error);
+                ui.label("No changes can be saved. Back up your data before attempting a repair, then reopen CopyIt.");
+            });
+            return;
+        }
         let now = ctx.input(|i| i.time);
+        if let Some((_, copied_at)) = self.copied {
+            if now - copied_at >= 1.2 {
+                self.copied = None;
+            } else {
+                ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                    1.2 - (now - copied_at),
+                ));
+            }
+        }
         // Best-effort clear of a protected clipboard copy whose security window elapsed;
         // only clears what CopyIt itself still owns (sequence check inside).
         self.tick_clipboard(now);
-        // Poll off-thread vault KDF work; completion is handled without a busy loop.
-        self.poll_vault_work(ctx, now);
+        if let Some(guard) = self.protected_copy {
+            ctx.request_repaint_after(std::time::Duration::from_secs_f64(
+                (guard.expires_at - now).max(0.25),
+            ));
+        }
+        // Apply completion after handling dialog input, so Cancel wins on this frame.
+        let poll_vault = self.vault_work.is_some();
         let previous_theme = self.theme;
+        let dialog_open = self.editor.is_some() || self.vault_prompt.is_some();
+        let focus_search = !dialog_open
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::COMMAND, egui::Key::F));
+        let escape_dialog = dialog_open
+            && !ctx.memory(|m| m.any_popup_open())
+            && ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, egui::Key::Escape));
         // The visuals are *not* rebuilt here every frame: `Theme::visuals()` constructs a
         // whole `egui::Visuals` (and `set_visuals` clones the context style) for a value
         // that only changes when the user picks a different theme. `CopyIt::new` applies
         // the loaded theme once, and the theme selector below re-applies it on change.
 
-        // ---- Top bar: search, category filter, theme selector, new ----
+        self.toolbar(ctx, previous_theme, dialog_open, focus_search);
+        self.library_grid(ctx, now, dialog_open);
+        self.editor_window(ctx, escape_dialog);
+        self.vault_window(ctx, now, escape_dialog);
+        if poll_vault {
+            self.poll_vault_work(ctx, now);
+        }
+    }
+
+    fn toolbar(
+        &mut self,
+        ctx: &egui::Context,
+        previous_theme: Theme,
+        dialog_open: bool,
+        focus_search: bool,
+    ) {
         egui::TopBottomPanel::top("top").show(ctx, |ui| {
             ui.add_space(6.0);
-            ui.horizontal(|ui| {
+            ui.set_enabled(!dialog_open);
+            ui.horizontal_wrapped(|ui| {
                 ui.heading("CopyIt");
-                ui.add_space(16.0);
-                ui.label("\u{1F50D}");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("Search title, text, category\u{2026}")
-                        .desired_width(260.0),
-                );
-                if !self.search.is_empty() && ui.button("\u{00D7}").clicked() {
-                    self.search.clear();
+                if ui.button("+ New").clicked() && self.editor.is_none() {
+                    let mut editor = Editor::blank(&self.categories);
+                    if self.category_filter != "All" {
+                        editor.category.clone_from(&self.category_filter);
+                    }
+                    self.editor = Some(editor);
                 }
-                ui.add_space(12.0);
+                let search_width = if ui.available_width() > 780.0 {
+                    260.0
+                } else {
+                    184.0
+                };
+                let search_box = ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.search)
+                            .id(egui::Id::new("library-search"))
+                            .hint_text("Search title, text, category\u{2026}")
+                            .desired_width(search_width),
+                    )
+                    .on_hover_text("Search snippets (Ctrl+F)");
+                if focus_search {
+                    search_box.request_focus();
+                }
+                if !self.search.is_empty() && ui.button("Clear").clicked() {
+                    self.search.clear();
+                    search_box.request_focus();
+                }
 
                 // Category filter (and inline category creation).
                 let mut filter_selected = self.category_filter.clone();
                 let mut start_adding_category = false;
                 egui::ComboBox::from_id_source("cat_filter")
-                    .selected_text(self.category_filter.as_str())
+                    .selected_text(truncate_chars(&self.category_filter, 22))
                     .show_ui(ui, |ui| {
                         ui.selectable_value(&mut filter_selected, "All".to_string(), "All");
                         for c in &self.categories {
                             ui.selectable_value(&mut filter_selected, c.clone(), c);
                         }
-                        if ui
-                            .selectable_value(
-                                &mut filter_selected,
-                                "+ Add new category".to_string(),
-                                "+ Add new category",
-                            )
-                            .clicked()
-                        {
+                        ui.separator();
+                        if ui.button("+ Add new category").clicked() {
+                            ui.close_menu();
                             start_adding_category = true;
                         }
                     });
@@ -1607,21 +1596,53 @@ impl CopyIt {
                     self.adding_header_category = true;
                     self.new_header_category.clear();
                     self.category_error = None;
-                } else if filter_selected != self.category_filter
-                    && filter_selected != "+ Add new category"
-                {
+                } else if filter_selected != self.category_filter {
                     self.category_filter = filter_selected;
                     self.adding_header_category = false;
                     self.new_header_category.clear();
                     self.category_error = None;
                 }
-                if self.adding_header_category {
+                egui::ComboBox::from_id_source("theme_select")
+                    .selected_text(self.theme.name())
+                    .show_ui(ui, |ui| {
+                        for t in Theme::all() {
+                            ui.selectable_value(&mut self.theme, *t, t.name());
+                        }
+                    });
+                if self.theme != previous_theme {
+                    self.theme_raw = None;
+                    ctx.set_visuals(self.theme.visuals());
+                    ctx.request_repaint();
+                    let _ = self.save_config();
+                }
+                if self.vault_meta.is_some() || self.any_protected {
+                    if self.vault.is_locked() {
+                        if ui
+                            .button("Vault locked")
+                            .on_hover_text("Unlock the vault")
+                            .clicked()
+                        {
+                            self.vault_prompt = Some(VaultPrompt::unlock_with_no_pending());
+                        }
+                    } else {
+                        ui.label("Vault unlocked");
+                        if ui.button("Lock Vault").clicked() {
+                            self.lock_vault();
+                        }
+                    }
+                }
+            });
+            if self.adding_header_category {
+                ui.horizontal_wrapped(|ui| {
                     let previous_category = self.new_header_category.clone();
                     let input = ui.add(
                         egui::TextEdit::singleline(&mut self.new_header_category)
                             .hint_text("New category")
-                            .desired_width(120.0),
+                            .desired_width(160.0),
                     );
+                    if input.gained_focus() {
+                        ctx.request_repaint();
+                    }
                     self.clear_category_error_on_input_change(&previous_category);
                     // Only treat Enter as "submit" when it was typed into *this* field.
                     // A bare `key_pressed(Enter)` also fired for Enter pressed in the
@@ -1648,66 +1669,18 @@ impl CopyIt {
                             self.category_error = None;
                         }
                     }
+                    if ui.button("Cancel").clicked()
+                        || (!dialog_open && ui.input(|i| i.key_pressed(egui::Key::Escape)))
+                    {
+                        self.adding_header_category = false;
+                        self.new_header_category.clear();
+                        self.category_error = None;
+                    }
                     if let Some(err) = &self.category_error {
-                        ui.colored_label(WARNING_COLOR, err);
-                    }
-                }
-
-                ui.add_space(12.0);
-                egui::ComboBox::from_id_source("theme_select")
-                    .selected_text(self.theme.name())
-                    .show_ui(ui, |ui| {
-                        for t in Theme::all() {
-                            ui.selectable_value(&mut self.theme, *t, t.name());
-                        }
-                    });
-                if self.theme != previous_theme {
-                    ctx.set_visuals(self.theme.visuals());
-                    // The top bar above has already been painted with the old visuals, so
-                    // ask for one more frame to redraw everything with the new ones.
-                    ctx.request_repaint();
-                    let _ = self.save_config();
-                }
-
-                // Vault state, shown only when at least one snippet is protected. The
-                // indicator uses plain labels (the padlock emoji isn't reliably in
-                // egui's default fonts); while unlocked a Lock button drops the key.
-                if self.any_protected {
-                    ui.add_space(12.0);
-                    match &self.vault {
-                        VaultState::Locked => {
-                            // H-07: Make "Vault locked" clickable to open unlock prompt
-                            if ui
-                                .button(
-                                    egui::RichText::new("Vault locked")
-                                        .color(egui::Color32::from_rgb(0xef, 0x44, 0x44)),
-                                )
-                                .clicked()
-                            {
-                                self.vault_prompt = Some(VaultPrompt::unlock_with_no_pending());
-                            }
-                        }
-                        VaultState::Unlocked(_) => {
-                            ui.label(
-                                egui::RichText::new("Vault unlocked")
-                                    .color(egui::Color32::from_rgb(0x10, 0xb9, 0x81)),
-                            );
-                            // H-02: Disable Lock button while editor is open
-                            ui.add_enabled_ui(self.editor.is_none(), |ui| {
-                                if ui.button("Lock Vault").clicked() {
-                                    self.lock_vault();
-                                }
-                            });
-                        }
-                    }
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if ui.button("+ New").clicked() && self.editor.is_none() {
-                        self.editor = Some(Editor::blank(&self.categories));
+                        ui.colored_label(ui.visuals().error_fg_color, err);
                     }
                 });
-            });
+            }
             // Borrow the message instead of cloning it every frame; the dismiss click is
             // recorded in a local and applied after the closure releases the borrow.
             if !self.save_error.is_empty() {
@@ -1716,62 +1689,52 @@ impl CopyIt {
                 ui.horizontal(|ui| {
                     ui.add_space(16.0);
                     let joined = self.save_error.join("\n");
-                    ui.colored_label(WARNING_COLOR, format!("\u{26A0} {joined}"));
+                    ui.colored_label(ui.visuals().error_fg_color, format!("\u{26A0} {joined}"));
                     // Startup notices (e.g. a recovered corrupt file) are not tied to a
                     // later successful save, so give the user a way to acknowledge them.
-                    if ui
-                        .small_button("\u{00D7}")
-                        .on_hover_text("Dismiss")
-                        .clicked()
-                    {
+                    if ui.small_button("Dismiss").clicked() {
                         dismissed = true;
                     }
                 });
                 if dismissed {
-                    self.save_error.clear();
+                    self.save_error.retain(|e| {
+                        e.starts_with(SNIPPETS_SAVE_ERROR) || e.starts_with(CONFIG_SAVE_ERROR)
+                    });
                 }
-            }
-            // Recovery mode: a corrupt file whose backup rename failed is write-protected
-            // for the rest of the session. This notice is deliberately not dismissable —
-            // saves for that file are being refused, so hiding it would present a
-            // successful-save experience that isn't real.
-            if self.refuse_snippets_overwrite || self.refuse_config_overwrite {
-                ui.add_space(4.0);
-                ui.horizontal(|ui| {
-                    ui.add_space(16.0);
-                    let mut msg = String::from("\u{26D4} Recovery mode:");
-                    if self.refuse_snippets_overwrite {
-                        msg.push_str(
-                            " snippets.json couldn't be backed up while corrupt, so it was left \
-                             untouched — the cards below are a fallback library and changes to \
-                             them are NOT saved.",
-                        );
+                let retry_snippets = self
+                    .save_error
+                    .iter()
+                    .any(|e| e.starts_with(SNIPPETS_SAVE_ERROR));
+                let retry_settings = self
+                    .save_error
+                    .iter()
+                    .any(|e| e.starts_with(CONFIG_SAVE_ERROR));
+                if (retry_snippets || retry_settings) && ui.button("Retry save").clicked() {
+                    if retry_snippets {
+                        self.save_snippets();
                     }
-                    if self.refuse_config_overwrite {
-                        if self.refuse_snippets_overwrite {
-                            msg.push_str(" Also:");
-                        }
-                        msg.push_str(
-                            " config.json couldn't be backed up while corrupt, so it was left \
-                             untouched — theme/category/vault changes will revert on restart.",
-                        );
+                    if retry_settings {
+                        let _ = self.save_config();
                     }
-                    msg.push_str(
-                        " Copy the file elsewhere, fix or remove it, then restart CopyIt.",
-                    );
-                    ui.colored_label(WARNING_COLOR, msg);
-                });
+                }
             }
             ui.add_space(6.0);
         });
+    }
 
-        // ---- Main grid ----
+    fn library_grid(&mut self, ctx: &egui::Context, now: f64, dialog_open: bool) {
         // Visible-card indices come from the memoized filter: the scan over every
         // snippet's title/body/category only reruns when the query, the category
         // selection, or the library itself changes — not on every repaint.
+        let filter_changed =
+            self.filter.search != self.search || self.filter.category != self.category_filter;
         let filtered = self.take_filtered();
 
         egui::CentralPanel::default().show(ctx, |ui| {
+            ui.set_enabled(!dialog_open && self.editor.is_none() && self.vault_prompt.is_none());
+            if !ui.is_enabled() {
+                self.drag = None;
+            }
             if filtered.is_empty() {
                 // No cards are on screen, so there is nothing to drop onto and the
                 // drag-handling code below is skipped entirely. Abandon any drag now;
@@ -1791,9 +1754,11 @@ impl CopyIt {
                             .weak(),
                         );
                     } else {
-                        ui.label(
-                            egui::RichText::new("No snippets match your search or filter.").weak(),
-                        );
+                        ui.label("No snippets match your search or filter.");
+                        if ui.button("Clear search and category").clicked() {
+                            self.search.clear();
+                            self.category_filter = "All".into();
+                        }
                     }
                 });
                 return;
@@ -1803,21 +1768,23 @@ impl CopyIt {
             let mut drag_start: Option<(u64, egui::Pos2)> = None;
             let mut hover_cursor: Option<egui::CursorIcon> = None;
 
-            let scroll_output =
-                egui::ScrollArea::vertical()
-                    .auto_shrink([false; 2])
-                    .show(ui, |ui| {
-                        ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
-                        ui.add_space(grid::GRID_TOP_SPACE);
-                        self.card_grid(
-                            ui,
-                            &filtered,
-                            now,
-                            &mut actions,
-                            &mut drag_start,
-                            &mut hover_cursor,
-                        )
-                    });
+            let mut scroll = egui::ScrollArea::vertical().auto_shrink([false; 2]);
+            if filter_changed {
+                scroll = scroll.vertical_scroll_offset(0.0);
+                self.drag = None;
+            }
+            let scroll_output = scroll.show(ui, |ui| {
+                ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
+                ui.add_space(grid::GRID_TOP_SPACE);
+                self.card_grid(
+                    ui,
+                    &filtered,
+                    now,
+                    &mut actions,
+                    &mut drag_start,
+                    &mut hover_cursor,
+                )
+            });
 
             // Process normal click actions. Protected cards are gated here: while
             // the vault is locked the action is parked behind the unlock prompt
@@ -1929,15 +1896,15 @@ impl CopyIt {
 
         // Hand the index buffer back so its allocation is reused next frame.
         self.restore_filtered(filtered);
+    }
 
-        // ---- Editor window (new / edit / delete) ----
-        // Modal editor for creating or modifying snippets; supports inline category creation via the dropdown
+    fn editor_window(&mut self, ctx: &egui::Context, escape_dialog: bool) {
         if self.editor.is_some() {
             let mut ed = self.editor.take().unwrap();
             // Borrowed, not cloned: the whole category list used to be duplicated on
             // every frame the editor was open.
             let categories = &self.categories;
-            let mut window_open = true;
+            let mut window_open = !escape_dialog;
             let mut result = EditorResult::None;
             let title = if ed.id.is_some() {
                 "Edit snippet"
@@ -1950,18 +1917,16 @@ impl CopyIt {
             // Content editor scroll internally.
             let screen_height = ctx.screen_rect().height();
             let max_window_height = screen_height * 0.85;
-            let reserved_for_fixed = 170.0; // title/category row + label + buttons + spacing
-            let max_content_height = (max_window_height - reserved_for_fixed).max(120.0);
-
-            // The protect checkbox only makes sense with a vault available: it is
-            // enabled while the vault is unlocked, or when no vault exists yet (the
-            // first-ever-protect path, which runs password creation before saving).
-            let can_protect = self.vault.is_unlocked() || self.vault_meta.is_none();
+            let reserved_for_fixed = if ed.adding_category { 272.0 } else { 240.0 };
+            let max_content_height = (max_window_height - reserved_for_fixed).max(54.0);
+            let body_id = egui::Id::new("snippet-editor-body");
+            let title_id = egui::Id::new("snippet-editor-title");
+            let description_id = egui::Id::new("snippet-editor-description");
 
             egui::Window::new(title)
                 .collapsible(false)
                 .resizable(true)
-                .default_width(540.0)
+                .default_width((ctx.screen_rect().width() - 64.0).min(540.0))
                 .max_height(max_window_height)
                 .open(&mut window_open)
                 .show(ctx, |ui| {
@@ -1971,11 +1936,9 @@ impl CopyIt {
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.label("Title");
-                            ui.add(
-                                egui::TextEdit::singleline(&mut ed.title)
-                                    .desired_width(280.0)
-                                    .char_limit(200),
-                            );
+                            let title = ui.add(egui::TextEdit::singleline(&mut ed.title)
+                                .id(title_id).desired_width(260.0).char_limit(200));
+                            if ed.focus_title { title.request_focus(); ed.focus_title = false; }
                         });
 
                         ui.add_space(12.0);
@@ -1985,30 +1948,27 @@ impl CopyIt {
                             let display = if ed.adding_category {
                                 "+ Add new category".to_string()
                             } else {
-                                ed.category.clone()
+                                truncate_chars(&ed.category, 22)
                             };
-                            let mut selected = display.clone();
                             egui::ComboBox::from_id_source("cat_select")
-                                .width(180.0)
+                                .width(160.0)
                                 .selected_text(display)
                                 .show_ui(ui, |ui| {
                                     for c in categories {
-                                        ui.selectable_value(&mut selected, c.clone(), c);
+                                        if ui.selectable_value(&mut ed.category, c.clone(), c).clicked() {
+                                            ed.adding_category = false;
+                                        }
                                     }
-                                    ui.selectable_value(
-                                        &mut selected,
-                                        "+ Add new category".to_string(),
-                                        "+ Add new category",
-                                    );
+                                    ui.separator();
+                                    if ui.button("+ Add new category").clicked() {
+                                        ed.adding_category = true;
+                                        ui.close_menu();
+                                    }
                                 });
-                            if selected == "+ Add new category" {
-                                ed.adding_category = true;
-                            } else {
-                                ed.adding_category = false;
-                                ed.category = selected;
-                            }
-
-                            if ed.adding_category {
+                        });
+                    });
+                    if ed.adding_category {
+                        ui.horizontal(|ui| {
                                 let previous_category = ed.new_category.clone();
                                 let input = ui.add(
                                     egui::TextEdit::singleline(&mut ed.new_category)
@@ -2027,12 +1987,24 @@ impl CopyIt {
                                 if ed.new_category != previous_category {
                                     ed.category_error = None;
                                 }
-                                if let Some(err) = &ed.category_error {
-                                    ui.colored_label(WARNING_COLOR, err);
+                                if ui.button("Cancel category").clicked() {
+                                    ed.adding_category = false;
+                                    ed.new_category.clear();
+                                    ed.category_error = None;
                                 }
-                            }
                         });
-                    });
+                        if let Some(err) = &ed.category_error {
+                            ui.colored_label(ui.visuals().error_fg_color, err);
+                        }
+                    }
+                    ui.add_space(6.0);
+                    ui.label("Description (optional)");
+                    egui::ScrollArea::vertical().id_source("description-scroll")
+                        .auto_shrink([false, true]).max_height(38.0).show(ui, |ui| {
+                            ui.add(egui::TextEdit::multiline(&mut ed.description)
+                                .id(description_id).desired_rows(2).desired_width(f32::INFINITY)
+                                .char_limit(500)).on_hover_text("Searchable in CopyIt and shown in the browser extension. Descriptions are not encrypted.");
+                        });
                     ui.add_space(6.0);
 
                     ui.label("Content");
@@ -2042,7 +2014,7 @@ impl CopyIt {
                         .show(ui, |ui| {
                             ui.add(
                                 egui::TextEdit::multiline(&mut ed.body)
-                                    .desired_width(f32::INFINITY)
+                                    .id(body_id).desired_width(f32::INFINITY)
                                     .desired_rows(12)
                                     .font(egui::TextStyle::Monospace)
                                     .char_limit(100_000),
@@ -2050,16 +2022,16 @@ impl CopyIt {
                         });
                     ui.add_space(10.0);
 
-                    // "Protect this snippet" — the editor mirrors an existing card's
-                    // protection; saving with it checked encrypts the body. Enabled
-                    // only while a vault is available (see `can_protect` above).
-                    ui.add_enabled_ui(can_protect, |ui| {
-                        ui.checkbox(&mut ed.protect, "Protect this snippet");
+                    ui.scope(|ui| {
+                        let visuals = ui.visuals_mut();
+                        visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, visuals.weak_text_color());
+                        ui.checkbox(&mut ed.protect, "Protect this snippet")
+                            .on_hover_text("Encrypts the content. Title, category, description and the preview hint remain visible.");
                     });
                     ui.add_space(6.0);
 
                     ui.horizontal(|ui| {
-                        let can_save = !ed.title.trim().is_empty();
+                        let can_save = !ed.title.trim().is_empty() && !ed.adding_category;
                         if ui
                             .add_enabled(can_save, egui::Button::new("Save"))
                             .clicked()
@@ -2093,6 +2065,16 @@ impl CopyIt {
                     });
                 });
 
+            if !window_open
+                || matches!(
+                    result,
+                    EditorResult::Save | EditorResult::Cancel | EditorResult::Delete
+                )
+            {
+                for id in [body_id, title_id, description_id] {
+                    ctx.data_mut(|data| data.remove::<egui::text_edit::TextEditState>(id));
+                }
+            }
             // Pure transition: the button click plus the window's open/close flag
             // decide what happens next; the app only applies the outcome.
             match editor::decide(result, ed, window_open) {
@@ -2110,17 +2092,16 @@ impl CopyIt {
                 }
             }
         }
+    }
 
-        // ---- Vault prompt modal (unlock / create vault) ----
-        // Opened by gated card actions and by the first-ever-protect save. On
-        // success the pending action (copy, edit, or the folded-in editor save) runs
-        // immediately; on failure an inline error keeps the modal open. Cancelling
-        // restores an editor that was parked here so no edits are lost.
+    fn vault_window(&mut self, ctx: &egui::Context, now: f64, escape_dialog: bool) {
         if let Some(mut prompt) = self.vault_prompt.take() {
             let mut window_open = true;
             let mut submit = false;
-            let mut cancel = false;
+            let mut cancel = escape_dialog;
             let busy = self.vault_work.is_some();
+            let password_id = egui::Id::new("vault-password");
+            let confirm_id = egui::Id::new("vault-confirm");
             let title = match prompt.mode {
                 VaultPromptMode::Create => "Create vault password",
                 VaultPromptMode::Unlock => "Unlock vault",
@@ -2138,31 +2119,41 @@ impl CopyIt {
                              password — one password for all protected cards. Choose one \
                              below; it cannot be recovered if forgotten and is never stored."
                         }
-                        VaultPromptMode::Unlock => {
-                            "This card is protected. Unlock the vault to copy or edit its \
-                             content. Cards stay masked until then."
-                        }
+                        VaultPromptMode::Unlock => "Unlock to copy or edit protected snippets.",
                     };
                     ui.label(explain);
                     ui.add_space(8.0);
                     ui.horizontal(|ui| {
                         ui.label("Password");
-                        let password_input = ui.add(
+                        let password_input = ui.add_enabled(
+                            !busy,
                             egui::TextEdit::singleline(&mut prompt.password)
+                                .id(password_id)
                                 .password(true)
                                 .desired_width(220.0),
                         );
+                        let focus_once = egui::Id::new("vault-password-initial-focus");
+                        if !busy
+                            && !ctx.data_mut(|d| d.get_temp::<bool>(focus_once).unwrap_or(false))
+                        {
+                            password_input.request_focus();
+                            ctx.data_mut(|d| d.insert_temp(focus_once, true));
+                        }
                         let enter_pressed = password_input.lost_focus()
                             && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                        if enter_pressed {
+                        if enter_pressed && matches!(prompt.mode, VaultPromptMode::Unlock) {
                             submit = true;
+                        } else if enter_pressed {
+                            ctx.memory_mut(|m| m.request_focus(confirm_id));
                         }
                     });
                     if matches!(prompt.mode, VaultPromptMode::Create) {
                         ui.horizontal(|ui| {
                             ui.label("Confirm");
-                            let confirm_input = ui.add(
+                            let confirm_input = ui.add_enabled(
+                                !busy,
                                 egui::TextEdit::singleline(&mut prompt.confirm)
+                                    .id(confirm_id)
                                     .password(true)
                                     .desired_width(220.0),
                             );
@@ -2200,7 +2191,16 @@ impl CopyIt {
                 window_open = false;
             }
 
+            if !window_open || (submit && !busy) {
+                ctx.data_mut(|d| {
+                    for id in [password_id, confirm_id] {
+                        d.remove::<egui::text_edit::TextEditState>(id);
+                    }
+                    d.remove::<bool>(egui::Id::new("vault-password-initial-focus"));
+                });
+            }
             if !window_open {
+                self.vault_work_gen = self.vault_work_gen.wrapping_add(1);
                 // Cancelled: if an editor was parked here (first-ever protect),
                 // hand it back so the user keeps their draft. While a KDF job is
                 // in flight its pending holds the draft, so check there too.
@@ -2209,7 +2209,7 @@ impl CopyIt {
                         self.editor = Some(ed);
                     }
                 }
-                if let Some(PendingVaultAction::ProtectSave(ed)) = prompt.pending {
+                if let Some(PendingVaultAction::ProtectSave(ed)) = prompt.pending.take() {
                     self.editor = Some(ed);
                 }
             } else if submit {
@@ -2223,30 +2223,6 @@ impl CopyIt {
     }
 }
 
-/// Normalizes a freshly-loaded category list into the canonical form the app filters on:
-/// each entry is normalized, reserved names (blank, "All") are dropped, the list is
-/// deduplicated case-insensitively and sorted. A hand-edited or pre-fix `config.json`
-/// containing `"all"` could otherwise produce a dropdown entry indistinguishable from the
-/// reserved "All" filter sentinel.
-fn sanitize_categories(categories: &[String]) -> Vec<String> {
-    let mut out: Vec<String> = Vec::new();
-    for c in categories {
-        let cat = storage::normalize_category(c);
-        if storage::is_reserved_category(&cat) {
-            continue;
-        }
-        if out
-            .iter()
-            .any(|existing| storage::same_category(existing, &cat))
-        {
-            continue;
-        }
-        out.push(cat);
-    }
-    out.sort();
-    out
-}
-
 /// Finds the smallest positive id not present in `snippets`. Only used once the
 /// sequential id space is exhausted (every id up to `u64::MAX` is taken), which in
 /// practice means the library holds a hand-edited `id == u64::MAX`.
@@ -2256,9 +2232,8 @@ fn next_free_id_from_1(snippets: &[Snippet]) -> u64 {
         .unwrap_or(0)
 }
 
-/// Reassigns ids to duplicates in a library loaded from hand-editable JSON: the first
-/// occurrence of each id is kept, later duplicates get a fresh id. Prevents a duplicate
-/// id from making Delete (`retain(|s| s.id != id)`) remove every copy at once.
+/// Exercises the historical duplicate-ID policy; SQLite migration now rejects duplicates.
+#[cfg(test)]
 fn dedup_snippet_ids(snippets: &mut [Snippet]) {
     let mut seen: HashSet<u64> = HashSet::new();
     for i in 0..snippets.len() {
@@ -2349,18 +2324,21 @@ fn category_color(cat: &str) -> egui::Color32 {
 /// padlock glyph (U+1F512) is not guaranteed to render in egui's default fonts,
 /// so a small colored "PROTECTED" tag is used instead. The chip must be visually
 /// distinct from the (hash-colored) category badge.
-fn protected_chip(ui: &mut egui::Ui) {
-    let text_color = if ui.visuals().dark_mode {
-        egui::Color32::WHITE
-    } else {
-        egui::Color32::BLACK
-    };
+fn badge(ui: &mut egui::Ui, label: &str, background: egui::Color32) {
+    // Badge fills stay the same in every theme; use the same high-contrast ink.
     egui::Frame::none()
-        .fill(egui::Color32::from_rgb(0xa9, 0x7b, 0x00)) // dark amber, not in the badge palette
+        .fill(background)
         .rounding(egui::Rounding::same(4.0))
-        .inner_margin(egui::Margin::symmetric(5.0, 1.0))
+        .inner_margin(egui::Margin::symmetric(5.0, 2.0))
         .show(ui, |ui| {
-            ui.label(egui::RichText::new("PROTECTED").small().color(text_color));
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(label)
+                        .small()
+                        .color(egui::Color32::BLACK),
+                )
+                .truncate(true),
+            );
         });
 }
 
@@ -2386,15 +2364,23 @@ mod layout_tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).expect("create temp data dir");
         let store = Store::at(dir.clone());
+        let vault = snippets
+            .iter()
+            .any(|s| s.protection.is_some())
+            .then(|| VaultMeta {
+                salt: "test-placeholder".into(),
+                nonce: String::new(),
+                canary: String::new(),
+            });
         store
-            .save_snippets(&snippets)
-            .expect("seed fixture snippets");
-        store
-            .save_config(&Config {
-                categories,
-                theme: "Dark".into(),
-                vault: None,
-            })
+            .write_fixture(
+                &snippets,
+                &Config {
+                    categories,
+                    theme: "Dark".into(),
+                    vault,
+                },
+            )
             .expect("seed fixture config");
         let ctx = egui::Context::default();
         CopyIt::from_store(store, &ctx)
@@ -2457,7 +2443,7 @@ mod layout_tests {
                     ui.add_space(12.0);
                     let w2 = app.card(ui, 1, 300.0, 0.0, &mut actions, false).frame_rect;
                     assert!((w1.width() - 320.0).abs() < 0.1);
-                    assert!((w1.height() - 188.0).abs() < 0.1);
+                    assert!((w1.height() - CARD_H).abs() < 0.1);
                     let gap = w2.left() - w1.right();
                     assert!((gap - 12.0).abs() < 0.1, "gap = {}", gap);
                     let midpoint = (w1.right() + w2.left()) * 0.5;
@@ -2642,7 +2628,7 @@ mod layout_tests {
         assert_eq!(rects_out.len(), 4);
         for r in &rects_out {
             assert!((r.width() - 320.0).abs() < 0.1);
-            assert!((r.height() - 188.0).abs() < 0.1);
+            assert!((r.height() - CARD_H).abs() < 0.1);
         }
         let v_gap = rects_out[1].left() - rects_out[0].right();
         let v_mid = (rects_out[0].right() + rects_out[1].left()) * 0.5;
@@ -2864,15 +2850,15 @@ mod layout_tests {
 
         let (small_shapes, small_rects, small_content, cols) = run_grid(&small, 0.0);
         let (large_shapes, large_rects, large_content, large_cols) = run_grid(&large, 0.0);
-        assert_eq!(cols, 2);
-        assert_eq!(large_cols, 2);
+        assert_eq!(cols, 3);
+        assert_eq!(large_cols, cols);
 
         // Every card is accounted for, on-screen or not.
         assert_eq!(small_rects.len(), 40);
         assert_eq!(large_rects.len(), 400);
 
         // The scroll range still spans the whole library.
-        let expected_height = |n: usize| GRID_TOP_SPACE + (n as f32 / 2.0).ceil() * ROW_PITCH;
+        let expected_height = |n: usize| GRID_TOP_SPACE + n.div_ceil(cols) as f32 * ROW_PITCH;
         assert!(
             (small_content.y - expected_height(40)).abs() < 1.0,
             "content height {} != {}",
@@ -2912,7 +2898,7 @@ mod layout_tests {
         for (i, r) in deep_rects.iter().enumerate() {
             assert!((r.width() - CARD_W).abs() < 0.1);
             assert!((r.height() - CARD_H).abs() < 0.1);
-            let expected = grid_card_rect(i, 2, deep_rects[0].min, CARD_W, CARD_H, CARD_SPACING);
+            let expected = grid_card_rect(i, cols, deep_rects[0].min, CARD_W, CARD_H, CARD_SPACING);
             assert!(
                 r.min.distance(expected.min) < 0.1,
                 "card {i} at {:?}",
@@ -2931,7 +2917,7 @@ mod layout_tests {
         let below = deep_rects[gap_index];
         let pointer = egui::pos2(above.center().x, (above.bottom() + below.top()) * 0.5);
         assert_eq!(
-            nearest_gap(pointer, &deep_rects, 2, CARD_SPACING, CARD_W),
+            nearest_gap(pointer, &deep_rects, cols, CARD_SPACING, CARD_W),
             gap_index,
             "an off-screen gap must still be a valid drop target"
         );
@@ -2966,12 +2952,10 @@ mod layout_tests {
                         ui.spacing_mut().item_spacing = egui::vec2(0.0, 0.0);
                         ui.add_space(4.0);
 
-                        let card_inner_w = 300.0_f32;
-                        let card_inner_h = 168.0_f32;
-                        let card_frame_margin = 20.0_f32;
-                        let card_w = card_inner_w + card_frame_margin;
-                        let card_h = card_inner_h + card_frame_margin;
-                        let spacing = 12.0_f32;
+                        let card_inner_w = grid::CARD_INNER_W;
+                        let card_w = CARD_W;
+                        let card_h = CARD_H;
+                        let spacing = CARD_SPACING;
 
                         egui::Frame::none()
                             .inner_margin(egui::Margin::symmetric(18.0, 0.0))
@@ -2979,7 +2963,7 @@ mod layout_tests {
                                 let avail = ui.available_width();
                                 let cols = ((avail / (card_w + spacing)).floor() as usize).max(1);
                                 let origin = ui.cursor().min;
-                                assert_eq!(cols, 2);
+                                assert_eq!(cols, 3);
 
                                 for (i, chunk_start) in
                                     (0..filtered.len()).step_by(cols).enumerate()
@@ -3246,7 +3230,7 @@ mod layout_tests {
             "".to_string(),
             "Prompt".to_string(),
         ];
-        let clean = sanitize_categories(&raw);
+        let clean = storage::sanitize_categories(&raw);
         assert_eq!(clean, vec!["Git".to_string(), "Prompt".to_string()]);
         assert!(!clean.iter().any(|c| c.eq_ignore_ascii_case("all")));
         assert!(!clean.iter().any(|c| c.is_empty()));
@@ -4231,132 +4215,35 @@ mod layout_tests {
         assert!(app.vault_prompt.is_some());
     }
 
-    // ===== Workstream 1: per-file write protection after unrecoverable corruption-backup failure =====
-
-    /// Every class of library mutation (add/edit/delete/reorder) must refuse to touch a
-    /// corrupt snippets.json whose backup rename failed at startup.
     #[test]
-    fn blocked_snippets_file_survives_every_mutation_class() {
-        let mut app = test_app(
-            "refuse-every-mutation",
-            vec![snippet(1, "Git"), snippet(2, "Git")],
-            vec!["Git".into()],
-        );
-        let original = "original corrupt bytes".to_string();
-        let snippets_path = app.store.snippets_path.clone();
-        std::fs::write(&snippets_path, &original).unwrap();
-        app.refuse_snippets_overwrite = true;
-        let preserved = || {
-            assert_eq!(
-                std::fs::read_to_string(&snippets_path).unwrap(),
-                original,
-                "the corrupt recovery copy must stay byte-for-byte intact"
-            );
-        };
-
-        let mut added = Editor::blank(&app.categories);
-        added.title = "Added while blocked".into();
-        app.apply_save(added);
-        assert_eq!(app.snippets.len(), 3, "mutation applies in memory");
-        preserved();
-
-        let mut edited = Editor::from_snippet(&app.snippets[0], &app.categories);
-        edited.title = "Edited while blocked".into();
-        app.apply_save(edited);
-        preserved();
-
-        app.snippets.retain(|s| s.id != 2);
-        app.snippets_changed();
-        preserved();
-
-        let order: Vec<usize> = (0..app.snippets.len()).collect();
-        app.reorder(app.snippets[order[0]].id, order.len() - 1, &order);
-        preserved();
-
-        assert!(
-            app.save_error
-                .iter()
-                .any(|m| m.contains("snippets.json is corrupt")),
-            "the refusal error stays surfaced"
-        );
-    }
-
-    /// Theme/category/vault operations must not replace a corrupt config.json whose
-    /// backup rename failed at startup.
-    #[test]
-    fn blocked_config_file_survives_settings_changes() {
-        let mut app = test_app(
-            "refuse-config-changes",
-            vec![snippet(1, "Git")],
-            vec!["Git".into()],
-        );
-        let original = "original config recovery bytes";
-        std::fs::write(&app.store.config_path, original).unwrap();
-        app.refuse_config_overwrite = true;
-
-        app.theme_raw = None;
-        let _ = app.save_config();
-        assert_eq!(
-            std::fs::read_to_string(&app.store.config_path).unwrap(),
-            original,
-            "a theme change must preserve the corrupt config"
-        );
-
-        let canonical = app.add_category("prompt");
-        assert_eq!(canonical, "Prompt", "category registers in memory");
-        assert!(app.categories.contains(&"Prompt".to_string()));
-        assert_eq!(
-            std::fs::read_to_string(&app.store.config_path).unwrap(),
-            original,
-            "a category change must preserve the corrupt config"
-        );
-        assert!(
-            app.save_error
-                .iter()
-                .any(|m| m.contains("config.json is corrupt")),
-            "the refusal error stays surfaced"
-        );
-    }
-
-    /// With both files blocked simultaneously, neither file's protection is lifted or
-    /// hidden by the other file's save outcomes.
-    #[test]
-    fn both_files_blocked_stay_independently_blocked() {
-        let mut app = test_app(
-            "refuse-both-files",
-            vec![snippet(1, "Git")],
-            vec!["Git".into()],
-        );
-        let corrupt_snippets = "snippets recovery copy";
-        let corrupt_config = "config recovery copy";
-        std::fs::write(&app.store.snippets_path, corrupt_snippets).unwrap();
-        std::fs::write(&app.store.config_path, corrupt_config).unwrap();
-        app.refuse_snippets_overwrite = true;
-        app.refuse_config_overwrite = true;
-
+    fn blocked_startup_never_creates_a_database_or_renames_corrupt_input() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().into());
+        std::fs::write(&store.snippets_path, b"invalid legacy data").unwrap();
+        let ctx = egui::Context::default();
+        let mut app = CopyIt::from_store(store.clone(), &ctx);
+        assert!(app
+            .startup_error
+            .as_ref()
+            .unwrap()
+            .contains("snippets.json"));
+        assert!(app.snippets.is_empty());
+        assert!(app.save_config().is_err());
         app.save_snippets();
-        let _ = app.save_config();
-        assert!(app.refuse_snippets_overwrite && app.refuse_config_overwrite);
-        assert!(
-            app.save_error
-                .iter()
-                .any(|m| m.contains("snippets.json is corrupt")),
-            "snippets refusal stays surfaced"
-        );
-        assert!(
-            app.save_error
-                .iter()
-                .any(|m| m.contains("config.json is corrupt")),
-            "config refusal stays surfaced"
-        );
+        assert!(!store.db_path().exists());
         assert_eq!(
-            std::fs::read_to_string(&app.store.snippets_path).unwrap(),
-            corrupt_snippets
+            std::fs::read(store.snippets_path).unwrap(),
+            b"invalid legacy data"
         );
-        assert_eq!(
-            std::fs::read_to_string(&app.store.config_path).unwrap(),
-            corrupt_config
-        );
+    }
+
+    fn fail_settings_write(app: &CopyIt) {
+        let conn = rusqlite::Connection::open(app.store.db_path()).unwrap();
+        conn.execute_batch(
+            "CREATE TRIGGER reject_settings BEFORE DELETE ON categories
+            BEGIN SELECT RAISE(ABORT, 'simulated failed settings write'); END;",
+        )
+        .unwrap();
     }
 
     // ===== Workstream 2: settings persistence failures are non-silent =====
@@ -4370,9 +4257,10 @@ mod layout_tests {
             vec![snippet(1, "Git")],
             vec!["Git".into()],
         );
-        app.refuse_config_overwrite = true;
+        fail_settings_write(&app);
 
         app.theme_raw = None;
+        app.theme = Theme::Nord;
         let _ = app.save_config();
         assert!(
             app.save_error
@@ -4396,9 +4284,8 @@ mod layout_tests {
     #[test]
     fn repeated_save_failures_dont_duplicate_banner_entries() {
         let mut app = test_app("banner-dedup", vec![snippet(1, "Git")], vec!["Git".into()]);
-        app.refuse_snippets_overwrite = true;
-        app.refuse_config_overwrite = true;
-
+        // Simulate removal of the active DB after startup; saves must not recreate it.
+        std::fs::remove_file(app.store.db_path()).unwrap();
         for _ in 0..3 {
             app.save_snippets();
             let _ = app.save_config();
@@ -4406,12 +4293,12 @@ mod layout_tests {
         let snips = app
             .save_error
             .iter()
-            .filter(|m| m.contains("snippets.json is corrupt"))
+            .filter(|m| m.starts_with(SNIPPETS_SAVE_ERROR))
             .count();
         let cfg = app
             .save_error
             .iter()
-            .filter(|m| m.contains("config.json is corrupt"))
+            .filter(|m| m.starts_with(CONFIG_SAVE_ERROR))
             .count();
         assert_eq!(snips, 1, "snippets refusal shown once, got {snips}");
         assert_eq!(cfg, 1, "config refusal shown once, got {cfg}");
@@ -4454,39 +4341,17 @@ mod layout_tests {
         );
     }
 
-    // ===== Workstream 4: explicit migration / directory-init outcomes =====
-
-    /// A known failed legacy migration must be reported at startup instead of
-    /// masquerading as a clean first launch; a clean migration stays silent.
     #[test]
-    fn failed_migration_is_reported_not_hidden() {
-        let mut app = test_app("migration-report", vec![], vec![]);
-        assert!(app.save_error.is_empty());
-
-        let blocked = LegacyMigration {
-            snippets: MigrationOutcome::Blocked {
-                source: std::path::PathBuf::from("legacy").join("snippets.json"),
-                reason: "access is denied".into(),
-            },
-            config: MigrationOutcome::NoSource,
-        };
-        app.note_startup_problems(None, &blocked);
-        assert_eq!(app.save_error.len(), 1, "clean outcomes stay silent");
-        assert!(app.save_error[0].contains("snippets.json"));
-        assert!(app.save_error[0].contains("left untouched"));
-
-        let init_error = std::io::Error::other("the parameter is incorrect");
-        let clean = LegacyMigration {
-            snippets: MigrationOutcome::NoSource,
-            config: MigrationOutcome::NoSource,
-        };
-        app.note_startup_problems(Some(&init_error), &clean);
-        assert!(
-            app.save_error
-                .iter()
-                .any(|m| m.contains("Couldn't create the data folder") && m.contains("snippets")),
-            "init error names the data folder"
+    fn failed_settings_write_does_not_partially_commit_the_theme() {
+        let mut app = test_app(
+            "theme-rollback",
+            vec![snippet(1, "Git")],
+            vec!["Git".into()],
         );
+        fail_settings_write(&app);
+        app.theme = Theme::Nord;
+        assert!(app.save_config().is_err());
+        assert_eq!(app.store.initialize(None).unwrap().config.theme, "Dark");
     }
 
     // ===== Workstream 5: protected clipboard bounded lifetime =====
@@ -4518,6 +4383,107 @@ mod layout_tests {
         app.tick_clipboard(expires);
         assert!(handle.text().is_empty(), "our copy is cleared at expiry");
         assert!(app.protected_copy.is_none());
+    }
+
+    #[test]
+    fn locking_retains_the_guard_until_a_contended_clear_succeeds() {
+        let (mut app, _, key) = protected_test_app("clip-contended", "synthetic protected body");
+        let handle = with_sim_clipboard(&mut app);
+        app.vault.unlock_with_key(key);
+        let ctx = egui::Context::default();
+        app.copy_snippet(1, &ctx, 0.0);
+        handle.set_fail_writes(true);
+        app.lock_vault();
+        assert!(app.vault.is_locked() && app.protected_copy.is_some());
+        handle.set_fail_writes(false);
+        app.tick_clipboard(0.25);
+        assert!(app.protected_copy.is_none() && handle.text().is_empty());
+    }
+
+    #[test]
+    fn keyboard_search_and_escape_editor_work_at_minimum_window_size() {
+        let ctx = egui::Context::default();
+        let mut app = test_app(
+            "keyboard-dialog",
+            vec![snippet(1, "Git")],
+            vec!["Git".into()],
+        );
+        let key = |key, modifiers| egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        };
+        let frame = |modifiers, events| egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(560.0, 400.0),
+            )),
+            modifiers,
+            events,
+            ..Default::default()
+        };
+        let command = egui::Modifiers {
+            ctrl: true,
+            command: true,
+            ..Default::default()
+        };
+        let _ = ctx.run(frame(command, vec![key(egui::Key::F, command)]), |ctx| {
+            app.ui(ctx)
+        });
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(egui::Id::new("library-search"))
+        );
+        app.edit_snippet(1);
+        let _ = ctx.run(frame(egui::Modifiers::NONE, vec![]), |ctx| app.ui(ctx));
+        assert_eq!(
+            ctx.memory(|m| m.focused()),
+            Some(egui::Id::new("snippet-editor-title"))
+        );
+        let _ = ctx.run(
+            frame(
+                egui::Modifiers::NONE,
+                vec![key(egui::Key::Escape, egui::Modifiers::NONE)],
+            ),
+            |ctx| app.ui(ctx),
+        );
+        assert!(app.editor.is_none());
+        assert_eq!(
+            app.store.initialize(None).unwrap().snippets[0].title,
+            "Snippet 1"
+        );
+    }
+
+    #[test]
+    fn canceled_vault_completion_does_not_unlock_a_new_prompt() {
+        let (mut app, _, key) = protected_test_app("cancel-stale", "synthetic protected body");
+        let ctx = egui::Context::default();
+        let (tx, rx) = mpsc::channel();
+        app.vault_prompt = Some(VaultPrompt::unlock_for(PendingVaultAction::Copy(1)));
+        app.vault_work = Some(VaultWork {
+            gen: app.vault_work_gen,
+            kind: VaultWorkKind::Unlock,
+            pending: None,
+            rx,
+        });
+        let mut input = input_frame();
+        input.events.push(egui::Event::Key {
+            key: egui::Key::Escape,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        });
+        let _ = ctx.run(input, |ctx| app.ui(ctx));
+        assert!(app.vault_prompt.is_none() && app.vault_work.is_some());
+        app.vault_prompt = Some(VaultPrompt::unlock_with_no_pending());
+        assert!(tx
+            .send(Ok(VaultWorkOutput::Unlocked(zeroize::Zeroizing::new(key))))
+            .is_ok());
+        app.poll_vault_work(&ctx, 0.0);
+        assert!(app.vault_prompt.is_some() && app.vault_work.is_none() && app.vault.is_locked());
     }
 
     /// If the user or another app copies something new before the window elapses, the

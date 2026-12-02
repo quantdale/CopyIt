@@ -15,7 +15,7 @@ mod grid; // Card grid geometry, virtualization, insertion lines, and the drag s
 mod model; // Core data structure: Snippet (id, title, category, body)
 mod seed; // Default snippet library seeded on first launch for new users
 mod sqlite; // Canonical SQLite engine backing the shared copyit.db store
-mod storage; // JSON persistence, data directory resolution, and category normalization
+mod storage; // Legacy JSON migration input, data-dir resolution, and category normalization
 mod store; // Persistence seam: paths, legacy migration, load/save of snippets and config
 mod theme; // 37 selectable color themes via custom egui::Visuals
 mod vault; // Protected snippets: vault state, key derivation, and encryption
@@ -35,8 +35,8 @@ fn main() -> eframe::Result<()> {
     // it no simulation code is compiled and `--simulate` is simply unknown to
     // the app (it falls through to the normal window).
     #[cfg(feature = "sim")]
-    if let Some((journey, seed)) = sim::cli::parse() {
-        return sim::cli::run_headed(journey, seed);
+    if let Some(options) = sim::cli::parse() {
+        return sim::cli::run_headed(options);
     }
 
     let native_options = eframe::NativeOptions {

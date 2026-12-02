@@ -11,9 +11,9 @@
 use eframe::egui::{self, pos2, vec2, Pos2, Rect};
 
 /// Width of a card's inner content area.
-pub const CARD_INNER_W: f32 = 300.0;
+pub const CARD_INNER_W: f32 = 274.0;
 /// Height of a card's inner content area.
-pub const CARD_INNER_H: f32 = 168.0;
+pub const CARD_INNER_H: f32 = 118.0;
 /// The group frame around each card adds 10 px of inner margin on each side.
 pub const CARD_FRAME_MARGIN: f32 = 20.0;
 /// Full visible width of a card, frame included.
@@ -34,7 +34,7 @@ const DRAG_THRESHOLD: f32 = 4.0;
 
 /// Number of columns that fit `avail_width` px of content width.
 pub fn cols_for(avail_width: f32) -> usize {
-    ((avail_width / (CARD_W + CARD_SPACING)).floor() as usize).max(1)
+    (((avail_width + CARD_SPACING) / (CARD_W + CARD_SPACING)).floor() as usize).max(1)
 }
 
 /// Position of the card at index `i` of a grid of `cols` columns, computed
@@ -128,10 +128,12 @@ pub fn gap_point(
         (rects[g - 1].bottom() + rects[g].top()) * 0.5
     };
 
-    // Find the card column whose x-center is closest to the pointer's x position.
+    // The first row contains every x-coordinate in a uniform grid. Looking at
+    // every card here made `nearest_gap` quadratic in the number of rows.
     // `total_cmp` keeps this from panicking if a coordinate is ever NaN.
     let nearest_x = rects
         .iter()
+        .take(cols)
         .map(|r| r.center().x)
         .min_by(|a, b| (a - pointer.x).abs().total_cmp(&(b - pointer.x).abs()))
         .unwrap_or(rects[0].center().x);
@@ -166,6 +168,43 @@ pub fn nearest_gap(pointer: Pos2, rects: &[Rect], cols: usize, spacing: f32, car
     }
 
     best
+}
+
+#[cfg(test)]
+#[test]
+#[ignore = "timing benchmark; run with --ignored --nocapture"]
+fn benchmark_gap_lookup() {
+    use std::{hint::black_box, time::Instant};
+    let n = 10_000;
+    let cols = 3;
+    let rects: Vec<_> = (0..n)
+        .map(|i| grid_card_rect(i, cols, Pos2::ZERO, CARD_W, CARD_H, CARD_SPACING))
+        .collect();
+    let pointer = pos2(510.0, 480.0);
+    let time = Instant::now();
+    let mut old = 0;
+    let mut best_distance = f32::INFINITY;
+    for g in 0..=n {
+        let mut point = gap_point(g, &rects, cols, CARD_SPACING, CARD_W, pointer);
+        if g == 0 || g == n || g.is_multiple_of(cols) {
+            point.x = rects
+                .iter()
+                .map(|r| r.center().x)
+                .min_by(|a, b| (a - pointer.x).abs().total_cmp(&(b - pointer.x).abs()))
+                .unwrap();
+        }
+        let distance = pointer.distance(point);
+        if distance < best_distance {
+            old = g;
+            best_distance = distance;
+        }
+    }
+    let old_time = time.elapsed();
+    let time = Instant::now();
+    let new = black_box(nearest_gap(pointer, &rects, cols, CARD_SPACING, CARD_W));
+    let new_time = time.elapsed();
+    assert_eq!(old, new);
+    eprintln!("{n} cards: full-column scan {old_time:?}; first-row scan {new_time:?}");
 }
 
 /// Renders a dashed insertion line indicating where the dragged card would be dropped.
@@ -412,8 +451,8 @@ mod tests {
     #[test]
     fn cols_for_fits_available_width() {
         assert_eq!(cols_for(1000.0), 3);
-        assert_eq!(cols_for(CARD_W * 2.0 + CARD_SPACING * 2.0), 2);
-        assert_eq!(cols_for(CARD_W * 2.0 + CARD_SPACING * 2.0 - 1.0), 1);
+        assert_eq!(cols_for(CARD_W * 2.0 + CARD_SPACING), 2);
+        assert_eq!(cols_for(CARD_W * 2.0 + CARD_SPACING - 1.0), 1);
         assert_eq!(cols_for(1.0), 1);
     }
 

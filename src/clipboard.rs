@@ -1,31 +1,18 @@
-//! Clipboard abstraction for protected-copy lifetime.
-//! Keeps unsafe/platform code isolated. Production on Windows uses a small
-//! Win32 backend (sequence-number guarded clear); tests and non-Windows use a
-//! deterministic fake with the same protocol.
-//!
-//! NOTE: the two backends are selected by `cfg`; in any given build exactly one is
-//! constructed by `platform_default`, so the other is dead code in that target.
-//! The dead-code lint is therefore expected and intentionally silenced here.
-#![allow(dead_code)]
+//! Clipboard writes return an ownership token captured while the clipboard is
+//! open. Checking the token and clearing must happen under the same OS lock.
 
-use std::cell::RefCell;
 use std::io;
-use std::rc::Rc;
+#[cfg(any(test, feature = "sim", not(windows)))]
+use std::{cell::RefCell, rc::Rc};
 
-/// How long a protected copy stays on the clipboard before being cleared
-/// if still current. Matches the 30s target in the hardening campaign.
 pub const SECURITY_WINDOW_SECS: f64 = 30.0;
 
 pub trait ClipboardBackend {
-    fn set_text(&mut self, text: &str) -> io::Result<()>;
-    fn clear(&mut self) -> io::Result<()>;
-    fn sequence(&self) -> Option<u64>;
+    fn set_text(&mut self, text: &str) -> io::Result<Option<u64>>;
+    fn clear_if_current(&mut self, sequence: u64) -> io::Result<()>;
 }
 
-// ---------------------------------------------------------------------------
-// Sim / fake backend (tests, sim harness, non-Windows dev).
-// ---------------------------------------------------------------------------
-
+#[cfg(any(test, feature = "sim", not(windows)))]
 #[derive(Default)]
 struct SimState {
     text: String,
@@ -33,18 +20,18 @@ struct SimState {
     fail_writes: bool,
 }
 
-/// Deterministic in-process clipboard for tests and the simulation harness.
+#[cfg(any(test, feature = "sim", not(windows)))]
 pub struct SimClipboard {
     state: Rc<RefCell<SimState>>,
 }
 
-/// Observer handle that shares state with a `SimClipboard`. Cloned handles see
-/// the same text/sequence, so tests can assert after the app mutates its backend.
+#[cfg(any(test, feature = "sim", not(windows)))]
 #[derive(Clone)]
 pub struct SimHandle {
     state: Rc<RefCell<SimState>>,
 }
 
+#[cfg(any(test, feature = "sim", not(windows)))]
 impl SimClipboard {
     pub fn new() -> (Self, SimHandle) {
         let state = Rc::new(RefCell::new(SimState::default()));
@@ -55,178 +42,214 @@ impl SimClipboard {
             SimHandle { state },
         )
     }
-
-    pub fn new_shared(handle: SimHandle) -> Self {
-        Self {
-            state: handle.state.clone(),
-        }
-    }
 }
 
+#[cfg(any(test, feature = "sim", not(windows)))]
 impl ClipboardBackend for SimClipboard {
-    fn set_text(&mut self, text: &str) -> io::Result<()> {
+    fn set_text(&mut self, text: &str) -> io::Result<Option<u64>> {
+        use zeroize::Zeroize;
         let mut s = self.state.borrow_mut();
         if s.fail_writes {
             return Err(io::Error::other("simulated clipboard failure"));
         }
-        s.text = text.to_string();
+        s.text.zeroize();
+        s.text.push_str(text);
         s.seq = s.seq.wrapping_add(1);
-        Ok(())
+        Ok(Some(s.seq))
     }
 
-    fn clear(&mut self) -> io::Result<()> {
+    fn clear_if_current(&mut self, sequence: u64) -> io::Result<()> {
+        use zeroize::Zeroize;
         let mut s = self.state.borrow_mut();
-        if s.fail_writes {
-            return Err(io::Error::other("simulated clipboard failure"));
+        if s.seq == sequence {
+            if s.fail_writes {
+                return Err(io::Error::other("simulated clipboard failure"));
+            }
+            s.text.zeroize();
+            s.seq = s.seq.wrapping_add(1);
         }
-        s.text.clear();
-        s.seq = s.seq.wrapping_add(1);
         Ok(())
-    }
-
-    fn sequence(&self) -> Option<u64> {
-        Some(self.state.borrow().seq)
     }
 }
 
+#[cfg(any(test, feature = "sim", not(windows)))]
 impl SimHandle {
+    #[cfg(any(test, feature = "sim"))]
     pub fn text(&self) -> String {
         self.state.borrow().text.clone()
     }
 
-    pub fn sequence(&self) -> u64 {
-        self.state.borrow().seq
-    }
-
+    #[cfg(test)]
     pub fn overwrite(&self, text: &str) {
-        let mut s = self.state.borrow_mut();
-        s.text = text.to_string();
-        s.seq = s.seq.wrapping_add(1);
+        SimClipboard {
+            state: self.state.clone(),
+        }
+        .set_text(text)
+        .unwrap();
     }
 
+    #[cfg(test)]
     pub fn set_fail_writes(&self, fail: bool) {
         self.state.borrow_mut().fail_writes = fail;
     }
 }
 
-// ---------------------------------------------------------------------------
-// Windows backend (best-effort, sequence-guarded). Minimal unsafe, isolated.
-// Falls back to Sim behavior when not on Windows so `cargo test` never touches
-// the real clipboard.
-// ---------------------------------------------------------------------------
+#[cfg(windows)]
+mod windows {
+    use super::*;
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows_sys::Win32::{
+        Foundation::{GlobalFree, HGLOBAL, HWND},
+        System::{
+            DataExchange::{
+                CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
+                SetClipboardData,
+            },
+            Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND},
+            Ole::CF_UNICODETEXT,
+        },
+    };
 
-#[cfg(target_os = "windows")]
-pub struct WindowsClipboard;
+    pub(super) struct WindowsClipboard(pub HWND);
 
-#[cfg(target_os = "windows")]
-impl WindowsClipboard {
-    #[allow(dead_code)] // only called via `platform_default`'s Windows path (not the test target)
-    fn open() -> io::Result<()> {
-        // `OpenClipboard` can fail transiently if another app holds it; retry a few times.
-        for attempt in 0..5 {
-            let ok = unsafe {
-                windows_sys::Win32::System::DataExchange::OpenClipboard(std::ptr::null_mut())
-            };
-            if ok != 0 {
-                return Ok(());
-            }
-            if attempt + 1 < 5 {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-        }
-        Err(io::Error::last_os_error())
-    }
-}
-
-#[cfg(target_os = "windows")]
-impl ClipboardBackend for WindowsClipboard {
-    fn set_text(&mut self, text: &str) -> io::Result<()> {
-        use windows_sys::Win32::Foundation::{GlobalFree, HANDLE};
-        use windows_sys::Win32::System::DataExchange::{EmptyClipboard, SetClipboardData};
-        use windows_sys::Win32::System::Memory::{
-            GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE,
+    pub(super) fn for_window(window: &impl HasWindowHandle) -> Box<dyn ClipboardBackend> {
+        let owner = match window.window_handle().map(|handle| handle.as_raw()) {
+            Ok(RawWindowHandle::Win32(handle)) => handle.hwnd.get() as HWND,
+            _ => std::ptr::null_mut(),
         };
-        use windows_sys::Win32::System::Ole::CF_UNICODETEXT;
-
-        let wide: Vec<u16> = text.encode_utf16().chain(Some(0)).collect();
-        Self::open()?;
-        let res: io::Result<()> = unsafe {
-            if EmptyClipboard() == 0 {
-                Err(io::Error::last_os_error())
-            } else {
-                let bytes = wide.len() * std::mem::size_of::<u16>();
-                let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
-                if h.is_null() {
-                    Err(io::Error::last_os_error())
-                } else {
-                    let dest = GlobalLock(h);
-                    if dest.is_null() {
-                        GlobalFree(h);
-                        Err(io::Error::last_os_error())
-                    } else {
-                        std::ptr::copy_nonoverlapping(wide.as_ptr(), dest as *mut u16, wide.len());
-                        GlobalUnlock(h);
-                        if SetClipboardData(CF_UNICODETEXT as u32, h as HANDLE).is_null() {
-                            GlobalFree(h);
-                            Err(io::Error::last_os_error())
-                        } else {
-                            Ok(())
-                        }
-                    }
-                }
-            }
-        };
-        unsafe {
-            windows_sys::Win32::System::DataExchange::CloseClipboard();
-        }
-        res
+        Box::new(WindowsClipboard(owner))
     }
 
-    fn clear(&mut self) -> io::Result<()> {
-        use windows_sys::Win32::System::DataExchange::EmptyClipboard;
-        Self::open()?;
-        let res = unsafe {
-            if EmptyClipboard() == 0 {
+    struct ClipboardLock;
+    impl ClipboardLock {
+        fn open(owner: HWND) -> io::Result<Self> {
+            if owner.is_null() {
+                return Err(io::Error::other("window unavailable"));
+            }
+            // No sleeps on the UI thread. Expired protected copies retry on a later frame.
+            if unsafe { OpenClipboard(owner) } == 0 {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self)
+        }
+
+        fn sequence(&self) -> Option<u64> {
+            let n = unsafe { GetClipboardSequenceNumber() };
+            (n != 0).then_some(u64::from(n))
+        }
+
+        fn empty(&self) -> io::Result<()> {
+            if unsafe { EmptyClipboard() } == 0 {
                 Err(io::Error::last_os_error())
             } else {
                 Ok(())
             }
-        };
-        unsafe {
-            windows_sys::Win32::System::DataExchange::CloseClipboard();
         }
-        res
     }
 
-    fn sequence(&self) -> Option<u64> {
-        Some(
-            unsafe { windows_sys::Win32::System::DataExchange::GetClipboardSequenceNumber() }
-                as u64,
-        )
+    impl Drop for ClipboardLock {
+        fn drop(&mut self) {
+            unsafe { CloseClipboard() };
+        }
+    }
+
+    struct Allocation(HGLOBAL, usize);
+    impl Drop for Allocation {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                use zeroize::Zeroize;
+                unsafe {
+                    let ptr = GlobalLock(self.0).cast::<u16>();
+                    if !ptr.is_null() {
+                        std::slice::from_raw_parts_mut(ptr, self.1).zeroize();
+                        GlobalUnlock(self.0);
+                    }
+                    GlobalFree(self.0);
+                }
+            }
+        }
+    }
+
+    impl ClipboardBackend for WindowsClipboard {
+        fn set_text(&mut self, text: &str) -> io::Result<Option<u64>> {
+            if text.contains('\0') {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "clipboard text cannot contain a NUL character",
+                ));
+            }
+            // Prepare the memory before replacing any existing clipboard content.
+            let len = text.encode_utf16().count() + 1;
+            let bytes = len * size_of::<u16>();
+            // GHND includes zero-initialization, including padding in any
+            // allocation larger than the requested UTF-16 payload.
+            let data = unsafe { GlobalAlloc(GHND, bytes) };
+            if data.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            let dest = unsafe { GlobalLock(data) }.cast::<u16>();
+            if dest.is_null() {
+                let error = io::Error::last_os_error();
+                unsafe { GlobalFree(data) };
+                return Err(error);
+            }
+            for (i, word) in text.encode_utf16().chain(Some(0)).enumerate() {
+                unsafe { dest.add(i).write(word) };
+            }
+            unsafe { GlobalUnlock(data) };
+            let mut allocation = Allocation(data, len);
+            let lock = ClipboardLock::open(self.0)?;
+            lock.empty()?;
+            if unsafe { SetClipboardData(CF_UNICODETEXT as u32, data) }.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            // The OS owns the allocation now; never free or zeroize it here.
+            allocation.0 = std::ptr::null_mut();
+            Ok(lock.sequence())
+        }
+
+        fn clear_if_current(&mut self, expected: u64) -> io::Result<()> {
+            let lock = ClipboardLock::open(self.0)?;
+            if lock.sequence() == Some(expected) {
+                lock.empty()?;
+            }
+            Ok(())
+        }
     }
 }
 
-/// Platform default backend. On Windows this is the real Win32 clipboard; on
-/// other platforms (and in `cargo test` where touching the real clipboard would
-/// be flaky) it is a deterministic SimClipboard.
+pub fn for_window(_window: &eframe::CreationContext<'_>) -> Box<dyn ClipboardBackend> {
+    #[cfg(windows)]
+    {
+        windows::for_window(_window)
+    }
+    #[cfg(not(windows))]
+    {
+        platform_default()
+    }
+}
+
+#[cfg(not(windows))]
+struct EguiClipboard;
+
+#[cfg(not(windows))]
+impl ClipboardBackend for EguiClipboard {
+    fn set_text(&mut self, _: &str) -> io::Result<Option<u64>> {
+        Err(io::Error::other(
+            "protected clipboard is supported on Windows only",
+        ))
+    }
+    fn clear_if_current(&mut self, _: u64) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
 pub fn platform_default() -> Box<dyn ClipboardBackend> {
-    #[cfg(target_os = "windows")]
-    {
-        // In unit tests, avoid touching the real clipboard by default; test helpers
-        // install a SimClipboard explicitly. Use cfg(test) to force Sim in tests.
-        #[cfg(test)]
-        {
-            let (sim, _) = SimClipboard::new();
-            Box::new(sim)
-        }
-        #[cfg(not(test))]
-        {
-            Box::new(WindowsClipboard)
-        }
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let (sim, _) = SimClipboard::new();
-        Box::new(sim)
-    }
+    Box::new(EguiClipboard)
+}
+
+#[cfg(windows)]
+pub fn platform_default() -> Box<dyn ClipboardBackend> {
+    Box::new(windows::WindowsClipboard(std::ptr::null_mut()))
 }
