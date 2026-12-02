@@ -1,41 +1,31 @@
-//! The snippet library's persistence seam.
-//!
-//! Everything about *where* data lives and *how* it is loaded, migrated, and
-//! saved lives behind [`Store`]'s interface, so `app.rs` never opens a database
-//! or touches migration rules directly. Since Phase D the canonical store is the
-//! shared SQLite database (`copyit.db`); this module is a thin adapter over
-//! `sqlite.rs` that preserves the legacy JSON `Load`/`Missing`/`Corrupt`
-//! semantics the rest of the app already understands.
+//! Owns the canonical SQLite location and first-launch initialization. Legacy
+//! inputs are never edited by the desktop, and are retired only after verification.
 
 use crate::model::Snippet;
 use crate::sqlite;
-use crate::storage::{self, Config, Load};
+#[cfg(any(test, feature = "sim"))]
+use crate::storage::Load;
+use crate::storage::{self, Config, Load as LegacyLoad};
+#[cfg(any(test, feature = "sim"))]
+use rusqlite::Connection;
+use std::fs::{File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-/// Owns the on-disk location of the snippet library.
-///
-/// `snippets_path` / `config_path` point at the *legacy* JSON filenames only so
-/// that existing users' `snippets.json` / `config.json` can be discovered and
-/// imported; the live store is the sibling `copyit.db` SQLite file.
+#[derive(Clone)]
 pub struct Store {
     pub snippets_path: PathBuf,
     pub config_path: PathBuf,
 }
 
-impl Store {
-    /// Opens the stable per-user data directory and reports whether it could be
-    /// initialized. The store still points at the intended location even when
-    /// creation failed, so the caller can surface the exact path in the UI.
-    #[allow(dead_code)] // called by `CopyIt::new` (the production entry; not compiled into the test target)
-    pub fn open_initialized() -> (Self, Option<io::Error>) {
-        let (dir, init_error) = storage::ensure_data_dir();
-        (Self::at(dir), init_error)
-    }
+pub struct Snapshot {
+    pub snippets: Vec<Snippet>,
+    pub config: Config,
+    pub notices: Vec<String>,
+}
 
-    /// A store rooted at an explicit directory. Does not create the directory;
-    /// saving into a missing directory returns an `io::Error`.
+impl Store {
     pub fn at(dir: PathBuf) -> Self {
         Self {
             snippets_path: dir.join("snippets.json"),
@@ -43,169 +33,169 @@ impl Store {
         }
     }
 
-    /// The canonical SQLite database path (beside the legacy JSON files).
-    fn db_path(&self) -> PathBuf {
-        let dir = self
-            .snippets_path
+    fn dir(&self) -> &Path {
+        self.snippets_path
             .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| PathBuf::from("."));
-        sqlite::db_path_for(&dir)
+            .unwrap_or_else(|| Path::new("."))
     }
 
-    /// One-time recovery for users upgrading from earlier versions that stored
-    /// `snippets.json`/`config.json`: if the SQLite store doesn't exist yet,
-    /// import the first non-empty copy found. Runs at most once per process;
-    /// after the SQLite db exists it is authoritative and the JSON is ignored.
-    /// Returns per-file outcomes so a blocked migration cannot masquerade as a
-    /// clean first launch.
-    pub fn migrate_legacy(&self) -> LegacyMigration {
-        if self.db_path().exists() {
-            return LegacyMigration {
-                snippets: MigrationOutcome::NotNeeded,
-                config: MigrationOutcome::NotNeeded,
-            };
-        }
-        match self.import_legacy_json() {
-            ImportResult::Imported => LegacyMigration {
-                snippets: MigrationOutcome::Migrated {
-                    source: self.snippets_path.clone(),
-                },
-                config: MigrationOutcome::Migrated {
-                    source: self.config_path.clone(),
-                },
-            },
-            ImportResult::NoSource => LegacyMigration {
-                snippets: MigrationOutcome::NoSource,
-                config: MigrationOutcome::NoSource,
-            },
-            ImportResult::Corrupt(reason) => LegacyMigration {
-                snippets: MigrationOutcome::Blocked {
-                    source: self.snippets_path.clone(),
-                    reason: reason.clone(),
-                },
-                config: MigrationOutcome::Blocked {
-                    source: self.config_path.clone(),
-                    reason,
-                },
-            },
-        }
+    pub fn db_path(&self) -> PathBuf {
+        sqlite::db_path_for(self.dir())
     }
 
-    /// Loads the snippet library, distinguishing `Missing` (first launch, seed
-    /// the defaults) from `Corrupt` (there *is* user data that failed to parse).
-    /// A missing SQLite db is auto-imported from legacy JSON on this call.
-    pub fn load_snippets(&self) -> Load<Vec<Snippet>> {
+    /// Serialize initialization with the browser host. A reader never observes
+    /// a half-built canonical database, including on a fresh seed-only launch.
+    pub fn initialize(&self, fallback: Option<&Path>) -> io::Result<Snapshot> {
         let db = self.db_path();
-        if db.exists() {
-            return match sqlite::open_read_only(&db).and_then(|c| sqlite::load_all_snippets(&c)) {
-                Ok(v) => Load::Loaded(v),
-                Err(e) => Load::Corrupt(e.to_string()),
-            };
+        if db.try_exists()? {
+            return self.read_snapshot();
         }
-        match self.import_legacy_json() {
-            ImportResult::Imported => {
-                match sqlite::open_db(&db).and_then(|c| sqlite::load_all_snippets(&c)) {
-                    Ok(v) => Load::Loaded(v),
-                    Err(e) => Load::Corrupt(e.to_string()),
-                }
+        let _lock = migration_lock(self.dir(), Duration::from_secs(3))?;
+        if db.try_exists()? {
+            return self.read_snapshot();
+        }
+
+        let legacy_snippets = legacy_at::<Vec<Snippet>>(&self.snippets_path, fallback)?;
+        let legacy_config = legacy_at::<Config>(&self.config_path, fallback)?;
+        let migrated = legacy_snippets.is_some() || legacy_config.is_some();
+        let (mut snippets, snippets_source) = match legacy_snippets {
+            Some((value, source)) => (value, Some(source)),
+            None if migrated => (Vec::new(), None),
+            None => (crate::seed::defaults(), None),
+        };
+        let (mut config, config_source) = match legacy_config {
+            Some((value, source)) => (value, Some(source)),
+            None => (Config::from_snippets(&snippets), None),
+        };
+        if config.vault.is_none() && snippets.iter().any(|s| s.protection.is_some()) {
+            return Err(io::Error::other("Legacy protected snippets have no vault settings. Restore the matching config.json before restarting CopyIt."));
+        }
+        for snippet in &mut snippets {
+            snippet.category = storage::canonical_category(&snippet.category);
+            if snippet.protection.is_some() {
+                use zeroize::Zeroize;
+                snippet.body.zeroize();
             }
-            ImportResult::Corrupt(reason) => Load::Corrupt(reason),
-            ImportResult::NoSource => Load::Missing,
         }
+        config.categories = storage::sanitize_categories(&config.categories);
+        config.add_categories(snippets.iter().map(|s| s.category.as_str()));
+        if config.theme.is_empty() {
+            config.theme = "Dark".into();
+        }
+
+        let temp = tempfile::Builder::new()
+            .prefix(".copyit-desktop-")
+            .tempfile_in(self.dir())?
+            .into_temp_path();
+        let conn = sqlite::open_new(&temp).map_err(to_io)?;
+        sqlite::reconcile_snippets(&conn, &snippets).map_err(to_io)?;
+        sqlite::save_config(&conn, &config).map_err(to_io)?;
+        let time = epoch_nanos().to_string();
+        for (key, value) in [
+            (
+                "source_kind",
+                if migrated { "migrated" } else { "fresh-seeded" },
+            ),
+            ("migrated_at", time.as_str()),
+            ("source_snippets_sha256", source_hash(&snippets_source)),
+            ("source_config_sha256", source_hash(&config_source)),
+        ] {
+            conn.execute(
+                "INSERT INTO migration_meta (key, value) VALUES (?1, ?2)",
+                [key, value],
+            )
+            .map_err(to_io)?;
+        }
+        let integrity: String = conn
+            .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+            .map_err(to_io)?;
+        if integrity != "ok"
+            || sqlite::load_all_snippets(&conn).map_err(to_io)? != snippets
+            || sqlite::load_config(&conn).map_err(to_io)?.as_ref() != Some(&config)
+        {
+            return Err(io::Error::other(
+                "Could not verify the new CopyIt database; legacy files were not touched",
+            ));
+        }
+        drop(conn);
+        OpenOptions::new().write(true).open(&temp)?.sync_all()?;
+        temp.persist_noclobber(&db).map_err(io::Error::from)?;
+        let mut snapshot = self.read_snapshot()?;
+        for source in [snippets_source, config_source].into_iter().flatten() {
+            if let Err(e) = source.back_up() {
+                snapshot.notices.push(format!(
+                    "Imported data, but couldn't archive {}: {e}. The original was left in place.",
+                    source.path.display()
+                ));
+            }
+        }
+        Ok(snapshot)
     }
 
-    /// Loads the config (canonical categories, theme, vault metadata).
+    fn read_snapshot(&self) -> io::Result<Snapshot> {
+        let conn = sqlite::open_read_only(&self.db_path()).map_err(to_io)?;
+        let tx = conn.unchecked_transaction().map_err(to_io)?;
+        let snippets = sqlite::load_all_snippets(&tx).map_err(to_io)?;
+        let config = sqlite::load_config(&tx).map_err(to_io)?
+            .ok_or_else(|| io::Error::other("The database is missing settings. Keep the database and any legacy backups before attempting recovery."))?;
+        if config.vault.is_none() && snippets.iter().any(|s| s.protection.is_some()) {
+            return Err(io::Error::other(
+                "The database contains protected snippets but is missing its vault settings.",
+            ));
+        }
+        tx.commit().map_err(to_io)?;
+        Ok(Snapshot {
+            snippets,
+            config,
+            notices: Vec::new(),
+        })
+    }
+
+    #[cfg(any(test, feature = "sim"))]
+    pub fn load_snippets(&self) -> Load<Vec<Snippet>> {
+        self.inspect(|conn| sqlite::load_all_snippets(conn).map(Some))
+    }
+
+    #[cfg(any(test, feature = "sim"))]
     pub fn load_config(&self) -> Load<Config> {
-        let db = self.db_path();
-        if db.exists() {
-            return match sqlite::open_read_only(&db).and_then(|c| sqlite::load_config(&c)) {
-                Ok(Some(c)) => Load::Loaded(c),
+        self.inspect(sqlite::load_config)
+    }
+
+    #[cfg(any(test, feature = "sim"))]
+    fn inspect<T>(&self, read: impl FnOnce(&Connection) -> rusqlite::Result<Option<T>>) -> Load<T> {
+        let path = self.db_path();
+        match path.try_exists() {
+            Ok(true) => match sqlite::open_read_only(&path).and_then(|conn| read(&conn)) {
+                Ok(Some(data)) => Load::Loaded(data),
                 Ok(None) => Load::Missing,
                 Err(e) => Load::Corrupt(e.to_string()),
-            };
-        }
-        match self.import_legacy_json() {
-            ImportResult::Imported => {
-                match sqlite::open_db(&db).and_then(|c| sqlite::load_config(&c)) {
-                    Ok(Some(c)) => Load::Loaded(c),
-                    Ok(None) => Load::Missing,
-                    Err(e) => Load::Corrupt(e.to_string()),
-                }
-            }
-            ImportResult::Corrupt(reason) => Load::Corrupt(reason),
-            ImportResult::NoSource => Load::Missing,
+            },
+            Ok(false) => Load::Missing,
+            Err(e) => Load::Corrupt(e.to_string()),
         }
     }
 
-    /// Persists the snippet library (full reconcile: upsert all, delete removed,
-    /// keep sort order aligned with the in-memory list).
-    pub fn save_snippets(&self, snippets: &[Snippet]) -> io::Result<()> {
+    #[cfg(any(test, feature = "sim"))]
+    pub fn write_fixture(&self, snippets: &[Snippet], config: &Config) -> io::Result<()> {
         let db = self.db_path();
-        let conn = sqlite::open_db(&db).map_err(to_io)?;
+        let conn = if db.try_exists()? {
+            sqlite::open_existing(&db)
+        } else {
+            sqlite::open_new(&db)
+        }
+        .map_err(to_io)?;
+        sqlite::reconcile_snippets(&conn, snippets).map_err(to_io)?;
+        sqlite::save_config(&conn, config).map_err(to_io)
+    }
+
+    pub fn save_snippets(&self, snippets: &[Snippet]) -> io::Result<()> {
+        let conn = sqlite::open_existing(&self.db_path()).map_err(to_io)?;
         sqlite::reconcile_snippets(&conn, snippets).map_err(to_io)
     }
 
-    /// Persists the config (theme, canonical categories, vault triple).
     pub fn save_config(&self, config: &Config) -> io::Result<()> {
-        let db = self.db_path();
-        let conn = sqlite::open_db(&db).map_err(to_io)?;
-        sqlite::set_theme(&conn, &config.theme).map_err(to_io)?;
-        sqlite::set_categories(&conn, &config.categories).map_err(to_io)?;
-        sqlite::set_vault_meta(&conn, config.vault.as_ref()).map_err(to_io)?;
-        Ok(())
-    }
-
-    /// Imports legacy JSON into the SQLite store exactly once. Never deletes the
-    /// originals; on success they are renamed aside as `<name>.legacy-backup-<ts>`.
-    fn import_legacy_json(&self) -> ImportResult {
-        if self.db_path().exists() {
-            return ImportResult::Imported;
-        }
-        let snippets_src = storage::load(&self.snippets_path);
-        let config_src = storage::load_config(&self.config_path);
-
-        let any_loaded =
-            matches!(snippets_src, Load::Loaded(_)) || matches!(config_src, Load::Loaded(_));
-        let any_corrupt =
-            matches!(snippets_src, Load::Corrupt(_)) || matches!(config_src, Load::Corrupt(_));
-
-        // A corrupt legacy source must not be overwritten: refuse to create a db.
-        if any_corrupt && !any_loaded {
-            let reason = match (&snippets_src, &config_src) {
-                (Load::Corrupt(e), _) => e.clone(),
-                (_, Load::Corrupt(e)) => e.clone(),
-                _ => "corrupt legacy data".to_string(),
-            };
-            return ImportResult::Corrupt(reason);
-        }
-        if !any_loaded {
-            return ImportResult::NoSource;
-        }
-
-        let db = self.db_path();
-        let conn = match sqlite::open_db(&db) {
-            Ok(c) => c,
-            Err(e) => return ImportResult::Corrupt(e.to_string()),
-        };
-        let snips: Vec<Snippet> = match snippets_src {
-            Load::Loaded(v) => v,
-            _ => Vec::new(),
-        };
-        if let Err(e) = sqlite::reconcile_snippets(&conn, &snips) {
-            return ImportResult::Corrupt(e.to_string());
-        }
-        let cfg: Config = match config_src {
-            Load::Loaded(c) => c,
-            _ => Config::from_snippets(&snips),
-        };
-        let _ = sqlite::set_theme(&conn, &cfg.theme);
-        let _ = sqlite::set_categories(&conn, &cfg.categories);
-        let _ = sqlite::set_vault_meta(&conn, cfg.vault.as_ref());
-
-        backup_legacy(&self.snippets_path);
-        backup_legacy(&self.config_path);
-        ImportResult::Imported
+        let conn = sqlite::open_existing(&self.db_path()).map_err(to_io)?;
+        sqlite::save_config(&conn, config).map_err(to_io)
     }
 }
 
@@ -213,175 +203,194 @@ fn to_io(e: rusqlite::Error) -> io::Error {
     io::Error::other(e)
 }
 
-/// Renames `path` aside as a timestamped backup, leaving its contents fully
-/// recoverable. Failures are ignored: the import has already succeeded and a
-/// missing original simply means there is nothing to preserve.
-fn backup_legacy(path: &Path) {
-    if !path.exists() {
-        return;
-    }
-    let nanos = SystemTime::now()
+fn epoch_nanos() -> u128 {
+    SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    let backup = path.with_file_name(format!(
-        "{}.legacy-backup-{}",
-        path.file_name()
-            .map(|f| f.to_string_lossy().to_string())
-            .unwrap_or_default(),
-        nanos
-    ));
-    let _ = std::fs::rename(path, backup);
+        .unwrap_or_default()
+        .as_nanos()
 }
 
-/// Outcome of migrating one legacy data file into the SQLite store.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum MigrationOutcome {
-    NotNeeded,
-    NoSource,
-    Migrated { source: PathBuf },
-    Blocked { source: PathBuf, reason: String },
-}
-
-#[derive(Debug, Clone)]
-pub struct LegacyMigration {
-    pub snippets: MigrationOutcome,
-    pub config: MigrationOutcome,
-}
-
-impl LegacyMigration {
-    #[allow(dead_code)] // diagnostic helper; surfaced through `note_startup_problems` in some builds
-    pub fn all_clean(&self) -> bool {
-        matches!(
-            self.snippets,
-            MigrationOutcome::NotNeeded | MigrationOutcome::NoSource
-        ) && matches!(
-            self.config,
-            MigrationOutcome::NotNeeded | MigrationOutcome::NoSource
-        )
+fn migration_lock(dir: &Path, budget: Duration) -> io::Result<File> {
+    let lock = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(dir.join("migration.lock"))?;
+    let deadline = Instant::now() + budget;
+    loop {
+        // The native host uses this same fs2 lock, on the same file.
+        match fs2::FileExt::try_lock_exclusive(&lock) {
+            Ok(()) => return Ok(lock),
+            Err(e) if e.raw_os_error() == fs2::lock_contended_error().raw_os_error() => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(io::ErrorKind::WouldBlock, "Another CopyIt component is initializing the library. Restart CopyIt shortly."));
+                }
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            Err(e) => return Err(e),
+        }
     }
 }
 
-/// Internal result of a single legacy-JSON import attempt.
-enum ImportResult {
-    Imported,
-    NoSource,
-    Corrupt(String),
+struct Source {
+    path: PathBuf,
+    hash: String,
+}
+
+impl Source {
+    fn back_up(&self) -> io::Result<()> {
+        let filename = self
+            .path
+            .file_name()
+            .ok_or_else(|| io::Error::other("legacy file has no name"))?;
+        let mut name = filename.to_os_string();
+        name.push(format!(".legacy-backup-{}", epoch_nanos()));
+        let backup = self.path.with_file_name(name);
+        // Claim the destination without replacing an older backup. The hard link
+        // preserves the original bytes even if removing the source name fails.
+        std::fs::hard_link(&self.path, backup)?;
+        std::fs::remove_file(&self.path)
+    }
+}
+
+fn source_hash(source: &Option<Source>) -> &str {
+    source.as_ref().map_or("none", |s| s.hash.as_str())
+}
+
+fn legacy_at<T: serde::de::DeserializeOwned>(
+    primary: &Path,
+    fallback: Option<&Path>,
+) -> io::Result<Option<(T, Source)>> {
+    let secondary = fallback
+        .zip(primary.file_name())
+        .map(|(dir, name)| dir.join(name));
+    for path in std::iter::once(primary).chain(secondary.as_deref()).take(2) {
+        match storage::read_legacy(path) {
+            LegacyLoad::Loaded((value, hash)) => {
+                return Ok(Some((
+                    value,
+                    Source {
+                        path: path.to_owned(),
+                        hash,
+                    },
+                )))
+            }
+            LegacyLoad::Missing => (),
+            LegacyLoad::Corrupt(reason) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "{} couldn't be read: {reason}. The original was left untouched.",
+                        path.display()
+                    ),
+                ))
+            }
+        }
+    }
+    Ok(None)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn temp_dir(name: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!("copyit-store-{}-{name}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
-    fn snippet(id: u64, category: &str) -> Snippet {
-        Snippet {
-            id,
-            title: format!("Snippet {id}"),
-            description: String::new(),
-            category: category.to_string(),
-            body: "body".to_string(),
-            protection: None,
-        }
+    #[test]
+    fn clean_initialization_seeds_once_and_does_not_reseed_a_deleted_library() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().into());
+        assert_eq!(store.initialize(None).unwrap().snippets.len(), 6);
+        store.save_snippets(&[]).unwrap();
+        assert!(store.initialize(None).unwrap().snippets.is_empty());
     }
 
     #[test]
-    fn at_joins_the_fixed_filenames() {
-        let store = Store::at(PathBuf::from("some/dir"));
-        assert_eq!(store.snippets_path, PathBuf::from("some/dir/snippets.json"));
-        assert_eq!(store.config_path, PathBuf::from("some/dir/config.json"));
+    fn legacy_import_reads_the_old_exe_directory_and_ignores_json_afterwards() {
+        let dir = tempfile::tempdir().unwrap();
+        let old = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().into());
+        let legacy = Store::at(old.path().into());
+        let snippets = crate::seed::defaults();
+        crate::storage::save(&legacy.snippets_path, &snippets).unwrap();
+        let original = std::fs::read(&legacy.snippets_path).unwrap();
+        std::fs::write(&store.config_path, r#"{"theme":"Nord"}"#).unwrap();
+        let snapshot = store.initialize(Some(old.path())).unwrap();
+        assert_eq!(snapshot.snippets, snippets);
+        assert_eq!(snapshot.config.theme, "Nord");
+        let backup = std::fs::read_dir(old.path())
+            .unwrap()
+            .next()
+            .unwrap()
+            .unwrap()
+            .path();
+        assert_eq!(std::fs::read(backup).unwrap(), original);
+        assert!(!legacy.snippets_path.exists());
+        std::fs::write(&store.snippets_path, "broken").unwrap();
+        assert_eq!(store.initialize(None).unwrap().snippets, snippets);
     }
 
     #[test]
-    fn first_load_in_an_empty_dir_is_missing() {
-        let store = Store::at(temp_dir("empty"));
-        assert!(matches!(store.load_snippets(), Load::Missing));
-        assert!(matches!(store.load_config(), Load::Missing));
-    }
-
-    #[test]
-    fn save_and_load_round_trips_through_sqlite() {
-        let dir = temp_dir("roundtrip");
-        let store = Store::at(dir);
-        store
-            .save_snippets(&[snippet(1, "Git"), snippet(2, "Prompt")])
-            .unwrap();
-        store
-            .save_config(&Config {
-                categories: vec!["Git".into(), "Prompt".into()],
-                theme: "Nord".into(),
-                vault: None,
-            })
-            .unwrap();
-
-        match store.load_snippets() {
-            Load::Loaded(snippets) => {
-                assert_eq!(
-                    snippets.iter().map(|s| s.id).collect::<Vec<_>>(),
-                    vec![1, 2]
-                );
-            }
-            _ => panic!("saved snippets should load back"),
-        }
-        match store.load_config() {
-            Load::Loaded(config) => {
-                assert_eq!(
-                    config.categories,
-                    vec!["Git".to_string(), "Prompt".to_string()]
-                );
-                assert_eq!(config.theme, "Nord");
-            }
-            _ => panic!("saved config should load back"),
-        }
-    }
-
-    #[test]
-    fn legacy_json_is_imported_once_and_backed_up() {
-        let dir = temp_dir("import");
-        let store = Store::at(dir.clone());
-        let legacy_snips = vec![snippet(1, "Git")];
-        std::fs::write(
-            store.snippets_path.clone(),
-            serde_json::to_string(&legacy_snips).unwrap(),
-        )
-        .unwrap();
-        std::fs::write(
-            store.config_path.clone(),
-            serde_json::to_string(&Config {
-                categories: vec!["Git".into()],
-                theme: "Dark".into(),
-                vault: None,
-            })
-            .unwrap(),
-        )
-        .unwrap();
-
-        assert!(matches!(store.load_snippets(), Load::Loaded(_)));
-        // The SQLite db now owns the data and the JSON was renamed aside.
-        assert!(store.db_path().exists());
-        assert!(!store.snippets_path.exists());
-        assert!(!store.config_path.exists());
-
-        // A second load reads from the db, not the (now gone) JSON.
-        assert!(matches!(store.load_snippets(), Load::Loaded(_)));
-    }
-
-    #[test]
-    fn corrupt_legacy_json_is_not_overwritten() {
-        let dir = temp_dir("corrupt-import");
-        let store = Store::at(dir);
-        std::fs::write(store.snippets_path.clone(), "not json").unwrap();
-        match store.load_snippets() {
-            Load::Corrupt(_) => {}
-            other => panic!("expected Corrupt, got {other:?}"),
-        }
-        // No db was created over the corrupt source.
+    fn corrupt_config_with_valid_snippets_preserves_both_and_blocks_creation() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().into());
+        std::fs::write(&store.snippets_path, "[]").unwrap();
+        std::fs::write(&store.config_path, "broken").unwrap();
+        assert!(store
+            .initialize(None)
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("config.json"));
         assert!(!store.db_path().exists());
+        assert_eq!(std::fs::read(&store.config_path).unwrap(), b"broken");
+        assert_eq!(std::fs::read(&store.snippets_path).unwrap(), b"[]");
+    }
+
+    #[test]
+    fn failed_import_never_publishes_a_partial_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().into());
+        let mut snippets = crate::seed::defaults();
+        snippets[1].id = snippets[0].id;
+        crate::storage::save(&store.snippets_path, &snippets).unwrap();
+        let original = std::fs::read(&store.snippets_path).unwrap();
+        assert!(store.initialize(None).is_err());
+        assert!(!store.db_path().exists());
+        assert_eq!(std::fs::read(&store.snippets_path).unwrap(), original);
+    }
+
+    #[test]
+    fn desktop_respects_the_native_host_lock() {
+        let dir = tempfile::tempdir().unwrap();
+        let held = migration_lock(dir.path(), Duration::ZERO).unwrap();
+        assert_eq!(
+            migration_lock(dir.path(), Duration::ZERO)
+                .unwrap_err()
+                .kind(),
+            io::ErrorKind::WouldBlock
+        );
+        drop(held);
+        assert!(migration_lock(dir.path(), Duration::ZERO).is_ok());
+    }
+
+    #[test]
+    fn future_schema_and_non_database_are_left_untouched() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::at(dir.path().into());
+        std::fs::write(store.db_path(), b"not a database").unwrap();
+        assert!(store.initialize(None).is_err());
+        assert!(store.save_snippets(&[]).is_err());
+        assert_eq!(std::fs::read(store.db_path()).unwrap(), b"not a database");
+        std::fs::remove_file(store.db_path()).unwrap();
+        store.initialize(None).unwrap();
+        let conn = Connection::open(store.db_path()).unwrap();
+        conn.execute("UPDATE schema_migrations SET version = 2", [])
+            .unwrap();
+        assert!(store.initialize(None).is_err());
+        assert!(store.save_config(&Config::default()).is_err());
+        let journal: String = conn
+            .pragma_query_value(None, "journal_mode", |r| r.get(0))
+            .unwrap();
+        assert_eq!(journal, "delete", "refusal must not change journal mode");
     }
 }

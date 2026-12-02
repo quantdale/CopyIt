@@ -90,15 +90,13 @@ impl Intent {
         match self {
             Intent::ClickText(label) => ("click_text".into(), label.to_string()),
             Intent::ClickFirstText(label) => ("click_first_text".into(), label.to_string()),
-            Intent::TypeInto(field, text) => ("type_into".into(), format!("{field} <- {text}")),
-            Intent::ReplaceField(field, text) => {
-                ("replace_field".into(), format!("{field} <- {text}"))
-            }
+            Intent::TypeInto(field, _) => ("type_into".into(), (*field).into()),
+            Intent::ReplaceField(field, _) => ("replace_field".into(), (*field).into()),
             Intent::PressKey(key) => ("press_key".into(), format!("{key:?}")),
             Intent::Wait(ms) => ("wait".into(), format!("{ms}ms")),
             Intent::ExpectVisible(text) => ("expect_visible".into(), text.to_string()),
             Intent::ExpectAbsent(text) => ("expect_absent".into(), text.to_string()),
-            Intent::ExpectClipboard(text) => ("expect_clipboard".into(), text.to_string()),
+            Intent::ExpectClipboard(_) => ("expect_clipboard".into(), String::new()),
             Intent::ExpectStore(_) => ("expect_store".into(), String::new()),
             Intent::DragCard(from, to) => ("drag_card".into(), format!("{from} -> {to}")),
             Intent::ClickCardCopy(title) => ("click_card_copy".into(), title.to_string()),
@@ -232,14 +230,13 @@ pub fn materialize(run_dir: &Path, fixtures: &Fixtures) -> Result<Store, String>
         std::fs::write(&store.snippets_path, "this is definitely not json")
             .map_err(|e| format!("write corrupt fixture: {e}"))?;
     } else if !fixtures.use_seed_defaults {
+        let default = crate::storage::Config::from_snippets(&fixtures.snippets);
         store
-            .save_snippets(&fixtures.snippets)
-            .map_err(|e| format!("write fixture snippets: {e}"))?;
-    }
-    if let Some(config) = &fixtures.config {
-        store
-            .save_config(config)
-            .map_err(|e| format!("write fixture config: {e}"))?;
+            .write_fixture(
+                &fixtures.snippets,
+                fixtures.config.as_ref().unwrap_or(&default),
+            )
+            .map_err(|e| format!("write library fixture: {e}"))?;
     }
     if fixtures.block_save {
         // Make the canonical db file read-only: the app opens it read-only for
@@ -294,7 +291,6 @@ pub fn run_into(sim: &mut SimApp, journey: &Journey) -> Result<(), SimulationErr
 /// Runs a journey headlessly: fresh temp store, harness, steps, report.
 pub fn run(journey: &Journey, seed: u64) -> Result<Report, SimulationError> {
     let run_dir = run_dir_for(journey.name, seed);
-    let _ = std::fs::remove_dir_all(&run_dir);
     let store = materialize(&run_dir, &journey.fixtures).map_err(|e| {
         SimulationError::failed(journey.name, seed, 0, e, PathBuf::from("sim-report"))
     })?;
@@ -323,6 +319,7 @@ pub fn by_name(name: &str) -> Option<Journey> {
         error_corrupt(),
         error_read_only(),
         error_reserved_category(),
+        description_search(),
         theme_hopper(),
         vault_happy_unlock_copy(),
         vault_wrong_password(),
@@ -834,42 +831,26 @@ pub fn power_organizer_drag() -> Journey {
     }
 }
 
-/// ErrorHandler: a corrupt `snippets.json` is backed up and replaced by the
-/// seeded defaults, with a banner telling the user where the file went.
+/// ErrorHandler: corrupt legacy input blocks startup and is not modified.
 pub fn error_corrupt() -> Journey {
     Journey {
         name: "error-corrupt",
         persona: ERROR_HANDLER,
         fixtures: Fixtures::corrupt(),
         steps: vec![
-            Step::Intent(Intent::ExpectVisible("couldn't be read")),
-            Step::Intent(Intent::ExpectVisible("Update all repos (PowerShell)")),
-            Step::Intent(Intent::ExpectStore(Box::new(|store: &Store| {
-                match store.load_snippets() {
-                    crate::storage::Load::Loaded(snips) => {
-                        if snips.len() != 6 {
-                            return Err(format!("expected seeded defaults, got {}", snips.len()));
-                        }
-                        Ok(())
-                    }
-                    _other => Err("defaults should exist".into()),
+            Step::Intent(Intent::ExpectVisible("Couldn't open the library")),
+            Step::Intent(Intent::ExpectAbsent("+ New")),
+            Step::Intent(Intent::ExpectStore(Box::new(|store| {
+                if store.db_path().exists()
+                    || std::fs::read(&store.snippets_path).ok().as_deref()
+                        != Some(b"this is definitely not json")
+                {
+                    return Err(
+                        "invalid input was replaced or a canonical database was created".into(),
+                    );
                 }
+                Ok(())
             }))),
-            Step::Custom(Box::new(|sim| {
-                let backup = sim
-                    .store
-                    .snippets_path
-                    .with_file_name("snippets.json.corrupt");
-                if !backup.exists() {
-                    return Err("snippets.json.corrupt backup is missing".into());
-                }
-                let contents = std::fs::read_to_string(&backup).unwrap_or_default();
-                if contents == "this is definitely not json" {
-                    Ok(())
-                } else {
-                    Err(format!("backup bytes wrong: {contents:?}"))
-                }
-            })),
         ],
     }
 }
@@ -1117,6 +1098,53 @@ pub fn vault_happy_unlock_copy() -> Journey {
     }
 }
 
+/// Optional description is editable, persisted, and searchable through the real UI.
+pub fn description_search() -> Journey {
+    Journey {
+        name: "description-search",
+        persona: FIRST_RUN_EXPLORER,
+        fixtures: Fixtures::library(vec![], &["Notes"], "Light"),
+        steps: vec![
+            Step::Intent(Intent::ClickText("+ New")),
+            Step::Intent(Intent::TypeInto("Title", "Weekly review")),
+            Step::Intent(Intent::TypeInto(
+                "Description (optional)",
+                "JOURNAL CHECKLIST",
+            )),
+            Step::Intent(Intent::TypeInto("Content", "Write a short summary")),
+            Step::Intent(Intent::ClickText("Save")),
+            Step::Intent(Intent::RebuildFromStore),
+            Step::Intent(Intent::TypeInto(
+                "Search title, text, category…",
+                "journal checklist",
+            )),
+            Step::Intent(Intent::ExpectVisible("Weekly review")),
+            Step::Intent(Intent::ClickCardEdit("Weekly review")),
+            Step::Intent(Intent::ExpectVisible("JOURNAL CHECKLIST")),
+            Step::Intent(Intent::ReplaceField(
+                "Description (optional)",
+                "Weekly planning",
+            )),
+            Step::Intent(Intent::ClickText("Save")),
+            Step::Intent(Intent::ExpectVisible("No snippets match")),
+            Step::Intent(Intent::ClickText("Clear search and category")),
+            Step::Intent(Intent::ExpectVisible("Weekly review")),
+            Step::Intent(Intent::ExpectStore(Box::new(|store| {
+                match store.load_snippets() {
+                    crate::storage::Load::Loaded(snippets)
+                        if snippets.len() == 1 && snippets[0].description == "Weekly planning" =>
+                    {
+                        Ok(())
+                    }
+                    _ => Err("edited description was not persisted".into()),
+                }
+            }))),
+            Step::Intent(Intent::ClickCardEdit("Weekly review")),
+            Step::Intent(Intent::ExpectVisible("Weekly planning")),
+        ],
+    }
+}
+
 /// VaultWrongPassword: entering a wrong password into the unlock prompt is
 /// rejected inline with the vault kept locked and nothing copied; retrying with
 /// the correct password then succeeds and runs the pending copy.
@@ -1133,15 +1161,13 @@ pub fn vault_wrong_password() -> Journey {
             // A wrong password is rejected inline; the clipboard stays untouched.
             Step::Custom(Box::new(|sim| type_password(sim, "wrongpw"))),
             Step::Intent(Intent::ClickText("Unlock")),
+            Step::Intent(Intent::Wait(60)),
             Step::Intent(Intent::ExpectVisible("Wrong password. Try again.")),
             Step::Custom(Box::new(|sim| {
                 if sim.clipboard().is_empty() {
                     Ok(())
                 } else {
-                    Err(format!(
-                        "wrong password must not copy anything, clipboard {:?}",
-                        sim.clipboard()
-                    ))
+                    Err("wrong password must not copy anything".into())
                 }
             })),
             // Retry with the correct password: the pending copy now runs.
@@ -1309,6 +1335,11 @@ mod tests {
     }
 
     #[test]
+    fn sim_journeys_description_search() {
+        run_ok(&description_search(), 58);
+    }
+
+    #[test]
     fn sim_journeys_error_read_only() {
         run_ok(&error_read_only(), 47);
     }
@@ -1351,6 +1382,11 @@ mod tests {
         let journey = first_run_explorer();
         let a = report_of(run(&journey, 4242));
         let b = report_of(run(&journey, 4242));
+        assert_ne!(
+            a.report_dir, b.report_dir,
+            "reruns must not replace a prior report"
+        );
+        assert!(a.report_dir.join("event.log").is_file());
         assert_eq!(
             normalized(&a),
             normalized(&b),
@@ -1461,6 +1497,49 @@ mod tests {
         assert!(!dir.join("summary.txt").exists());
     }
 
+    #[test]
+    fn sim_journeys_report_omits_decrypted_editor_and_clipboard_payloads() {
+        const BODY: &str = "synthetic-fixture-secret-for-report-check";
+        let journey = Journey {
+            name: "redaction",
+            persona: FIRST_RUN_EXPLORER,
+            fixtures: protected_fixture(BODY, "Protected fixture"),
+            steps: vec![
+                Step::Intent(Intent::ClickCardCopy("Protected fixture")),
+                Step::Custom(Box::new(|sim| type_password(sim, VAULT_PASSWORD))),
+                Step::Intent(Intent::ClickText("Unlock")),
+                Step::Intent(Intent::Wait(60)),
+                Step::Intent(Intent::ExpectClipboard(BODY)),
+                Step::Intent(Intent::ClickCardEdit("Protected fixture")),
+                Step::Custom(Box::new(|sim| {
+                    sim.expect_visible(BODY)?; // Real editor renders the decrypted body.
+                    Err("synthetic failure with the protected editor still open".into())
+                })),
+            ],
+        };
+        let failure = run(&journey, 5678)
+            .err()
+            .expect("the journey deliberately fails");
+        assert_eq!(failure.step, journey.steps.len());
+        for file in ["event.log", "failure.log", "copyit.db"] {
+            let data = std::fs::read(failure.report_dir.join(file)).unwrap();
+            assert!(
+                !data
+                    .windows(BODY.len())
+                    .any(|chunk| chunk == BODY.as_bytes()),
+                "{file}"
+            );
+        }
+        let snapshot = std::fs::read_to_string(
+            failure
+                .report_dir
+                .join("snapshots")
+                .join(format!("step-{:03}.txt", failure.step)),
+        )
+        .unwrap();
+        assert!(snapshot.contains("protected editor snapshot omitted"));
+    }
+
     /// The harness refuses to build an app whose store is not under the
     /// per-run temp directory, before any frame is pumped.
     #[test]
@@ -1486,16 +1565,16 @@ mod tests {
     #[test]
     fn sim_journeys_harness_accepts_per_run_store() {
         let run_dir = run_dir_for("accept-probe", 1);
-        let _ = std::fs::remove_dir_all(&run_dir);
-        std::fs::create_dir_all(&run_dir).unwrap();
         let store = Store::at(run_dir.clone());
-        store.save_snippets(&[]).unwrap();
         store
-            .save_config(&Config {
-                categories: vec![],
-                theme: "Dark".into(),
-                vault: None,
-            })
+            .write_fixture(
+                &[],
+                &Config {
+                    categories: vec![],
+                    theme: "Dark".into(),
+                    vault: None,
+                },
+            )
             .unwrap();
         let sim = SimApp::build("accept-probe", store, FIRST_RUN_EXPLORER, run_dir, 1);
         assert!(sim.is_ok());

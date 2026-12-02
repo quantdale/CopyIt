@@ -35,8 +35,8 @@ fn main() -> eframe::Result<()> {
     // it no simulation code is compiled and `--simulate` is simply unknown to
     // the app (it falls through to the normal window).
     #[cfg(feature = "sim")]
-    if let Some((journey, seed)) = sim::cli::parse() {
-        return sim::cli::run_headed(journey, seed);
+    if let Some(options) = sim::cli::parse() {
+        return sim::cli::run_headed(options);
     }
 
     let native_options = eframe::NativeOptions {

@@ -1,68 +1,15 @@
-# Dependency audit notes
+# Desktop dependency audit
 
-**Reviewed:** 2026-08-28 on Windows, Rust 1.93.1, `cargo-audit 0.22.1`
+Reviewed 2026-12-02 on Windows with Rust 1.93.1. The desktop ships only for Windows. `cargo audit` scans the all-platform `Cargo.lock`; use `cargo tree --locked --target x86_64-pc-windows-msvc -i <crate>` to check reachability.
 
-The desktop application is a Windows-only release. The lockfile still contains
-all-platform dependency metadata, so the audit is recorded both unfiltered and
-against `x86_64-pc-windows-msvc` where the tool permits target filtering.
-
-## Commands and results
-
-| Command | Result |
+| Finding | Desktop disposition |
 | --- | --- |
-| `cargo audit` in `quantdale/CopyIt-brwsr-ext/native-host` | PASS; no findings |
-| `cargo audit` in this repository before justified ignore | one vulnerability plus five unmaintained/unsound warnings; details below |
-| `cargo audit --target-os windows` before justified ignore | same webbrowser finding; cargo-audit does not remove that crate from the target graph |
-| `cargo tree --target x86_64-pc-windows-msvc -i event-listener@5.4.1` | empty; the unsound event-listener chain is not in the Windows graph |
-| `npm audit` and `npm audit --omit=dev` in the extension repository | PASS; zero vulnerabilities |
+| RUSTSEC-2026-0459, bundled SQLite | Updated `rusqlite` to 0.41.1 and `libsqlite3-sys` to 0.39.1. No V1 schema change. |
+| RUSTSEC-2026-0592, `url` | Updated the transitive lockfile entry to 2.5.9. |
+| Yanked `clipboard-win` 5.4.1 | Updated the transitive lockfile entry to 5.4.3. |
+| RUSTSEC-2026-0194 and -0195, `quick-xml` | Pre-existing exception: absent from the Windows dependency graph. |
+| RUSTSEC-2026-0257, `webbrowser` | Pre-existing exception: the Windows implementation does not use the affected Unix `BROWSER` launcher. |
 
-`cargo audit 0.22.1` does not accept Cargo's `--locked` flag. All build/test
-gates use the committed `Cargo.lock`; the audit command is read-only and scans
-that lockfile.
+After these updates, `cargo audit` returned exit 0 with ten allowed warnings. Warnings remain visible, including Windows-reachable unmaintained `paste` and `ttf-parser`. The remainder involve other-platform dependency chains. There is no new advisory exception. Upgrading the pinned egui/eframe stack is a separate compatibility change.
 
-## Desktop findings and decisions
-
-### RUSTSEC-2026-0257 — webbrowser 0.8.15
-
-The advisory concerns Unix `BROWSER` environment-variable argument handling.
-The crate reaches the desktop lockfile through `eframe 0.27.2` →
-`egui-winit`, but CopyIt ships the Windows target only and does not use the
-Unix browser-launch implementation. This is therefore not an exploitable path
-in the shipped Windows binary.
-
-The advisory is explicitly listed in `.cargo/audit.toml` with this rationale,
-so the CI audit remains visible and reproducible without pretending the
-unfiltered lockfile is clean. Revisit the exception when `eframe` upgrades its
-`webbrowser` dependency; do not expand the ignore list without a target-tree
-and source-path review.
-
-### RUSTSEC-2026-0221 — event-listener 5.4.1
-
-This is an unsoundness warning reached through the Unix accessibility chain
-(`zbus`/`accesskit_unix`). The Windows-target tree is empty for
-`event-listener@5.4.1`, and the default audit command reports it as an allowed
-warning rather than an active vulnerability. It is not ignored silently.
-
-### Unmaintained dependency warnings
-
-The audit also reports `derivative 2.2.0`, `instant 0.1.13`, `paste 1.0.15`,
-and `ttf-parser 0.25.1` as unmaintained. `derivative`, `instant`, and the
-event-listener chain are Unix-only for the desktop target. `paste` and
-`ttf-parser` remain in the Windows graph through the pinned egui/eframe stack,
-but have no active vulnerability in this audit. They remain visible as
-warnings and are candidates for removal when the desktop UI dependencies are
-upgraded; no unrelated UI-major upgrade was folded into this campaign.
-
-## Extension findings and decisions
-
-The original npm audit reported six development-tool vulnerabilities through
-Vite/esbuild, Vitest/vite-node, and `vite-plugin-static-copy`. The unused
-static-copy plugin was removed; Vite, Vitest, and the coverage provider were
-upgraded to patched exact versions. A fresh `npm ci`, `npm audit`, and
-`npm audit --omit=dev` now report zero vulnerabilities.
-
-The extension workflows use `.node-version` (`24.3.0`), the desktop and host
-repositories use `rust-toolchain.toml` (`1.93.1`), and GitHub Actions references
-are pinned to immutable commit SHAs. The coordinated desktop compatibility
-commit is pinned in the extension CI workflow after the final desktop commit
-is created.
+The companion native-host checkout (`CopyIt-brwsr-ext` at `fa584f1`) is independently versioned. Its checked-in lockfile still resolves `libsqlite3-sys` 0.30.1, and auditing that checkout separately still reports RUSTSEC-2026-0459. The desktop lockfile fix does not remediate the host. A Windows native-messaging smoke test used that host solely to verify V1 database and vault interoperability; it did not certify the companion's dependency posture.

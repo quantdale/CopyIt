@@ -19,6 +19,7 @@ pub struct Editor {
     /// None = creating a new snippet; Some(id) = editing existing with this stable ID.
     pub id: Option<u64>,
     pub title: String,
+    pub description: String,
     pub category: String,
     /// Input buffer for inline category creation; cleared when the user confirms.
     pub new_category: String,
@@ -28,11 +29,14 @@ pub struct Editor {
     /// True when the snippet should be stored encrypted ("Protect this snippet").
     /// Mirrors an existing snippet's protection when editing; default false for new.
     pub protect: bool,
+    #[cfg(any(test, feature = "sim"))]
+    pub was_protected: bool,
     /// Set to true on first "Delete" click; requires a second "Confirm delete" to prevent accidents.
     pub confirm_delete: bool,
     /// Validation error for the inline category field (e.g. "All" is reserved); shown
     /// under the input and cleared as soon as the user edits it.
     pub category_error: Option<String>,
+    pub focus_title: bool,
 }
 
 impl Editor {
@@ -43,13 +47,17 @@ impl Editor {
         Editor {
             id: None,
             title: String::new(),
+            description: String::new(),
             category: categories.first().cloned().unwrap_or_default(),
             new_category: String::new(),
             adding_category: false,
             body: String::new(),
             protect: false,
+            #[cfg(any(test, feature = "sim"))]
+            was_protected: false,
             confirm_delete: false,
             category_error: None,
+            focus_title: true,
         }
     }
 
@@ -68,14 +76,26 @@ impl Editor {
         Editor {
             id: Some(s.id),
             title: s.title.clone(),
+            description: s.description.clone(),
             category,
             new_category: String::new(),
             adding_category: false,
             body: s.body.clone(),
             protect: s.protection.is_some(),
+            #[cfg(any(test, feature = "sim"))]
+            was_protected: s.protection.is_some(),
             confirm_delete: false,
             category_error: None,
+            focus_title: true,
         }
+    }
+}
+
+impl Drop for Editor {
+    fn drop(&mut self) {
+        use zeroize::Zeroize;
+        // A draft may still contain decrypted text after unchecking Protect.
+        self.body.zeroize();
     }
 }
 
@@ -148,13 +168,16 @@ mod tests {
         Editor {
             id,
             title: "Title".into(),
+            description: String::new(),
             category: "Git".into(),
             new_category: String::new(),
             adding_category: false,
             body: "Body".into(),
             protect: false,
+            was_protected: false,
             confirm_delete: false,
             category_error: None,
+            focus_title: true,
         }
     }
 

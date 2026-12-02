@@ -8,8 +8,7 @@ use std::path::{Path, PathBuf};
 /// (blank, or the reserved "All" filter label).
 pub const UNCATEGORIZED: &str = "Uncategorized";
 
-/// Resolves the preferred stable per-user directory where snippets.json and config.json
-/// live, WITHOUT creating it: `%APPDATA%\CopyIt` on Windows, falling back to the directory
+/// Resolves the stable per-user library directory without creating it: `%APPDATA%\CopyIt` on Windows, falling back to the directory
 /// containing the running .exe on non-Windows or when APPDATA is unset/empty.
 pub fn data_dir() -> PathBuf {
     if let Ok(appdata) = std::env::var("APPDATA") {
@@ -37,9 +36,6 @@ pub fn ensure_data_dir() -> (PathBuf, Option<std::io::Error>) {
     }
 }
 
-/// Legacy locations `snippets.json`/`config.json` may have been left in by
-/// earlier versions that stored data next to the .exe. Used for one-time
-/// migration into the new stable `data_dir()`.
 /// Outcome of reading one of the JSON data files.
 ///
 /// The three cases must stay distinct: `Missing` means "first launch, seed the
@@ -69,25 +65,19 @@ const MAX_DATA_FILE_BYTES: usize = 256 * 1024 * 1024;
 /// error for open/read/UTF-8 failures.
 fn read_bounded(path: &Path, limit: usize) -> io::Result<Option<String>> {
     use std::io::Read;
-    let mut file = std::fs::File::open(path)?;
-    let mut buf: Vec<u8> = Vec::new();
-    let mut chunk = [0u8; 64 * 1024];
-    loop {
-        let n = file.read(&mut chunk)?;
-        if n == 0 {
-            break;
-        }
-        if buf.len() + n > limit.saturating_add(1) {
-            return Ok(None);
-        }
-        buf.extend_from_slice(&chunk[..n]);
+    let file = std::fs::File::open(path)?;
+    let mut buf = Vec::new();
+    file.take((limit as u64).saturating_add(1))
+        .read_to_end(&mut buf)?;
+    if buf.len() > limit {
+        return Ok(None);
     }
     String::from_utf8(buf)
         .map(Some)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
 }
 
-fn load_json_limited<T: serde::de::DeserializeOwned>(path: &Path, limit: usize) -> Load<T> {
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path, limit: usize) -> Load<(T, String)> {
     if let Ok(meta) = std::fs::metadata(path) {
         if meta.len() > limit as u64 {
             return Load::Corrupt(format!(
@@ -106,23 +96,35 @@ fn load_json_limited<T: serde::de::DeserializeOwned>(path: &Path, limit: usize) 
         return Load::Missing;
     }
     match serde_json::from_str(&data) {
-        Ok(value) => Load::Loaded(value),
+        Ok(value) => {
+            use sha2::{Digest, Sha256};
+            Load::Loaded((value, format!("{:x}", Sha256::digest(data.as_bytes()))))
+        }
         Err(e) => Load::Corrupt(e.to_string()),
     }
 }
 
-fn load_json<T: serde::de::DeserializeOwned>(path: &Path) -> Load<T> {
+pub fn read_legacy<T: serde::de::DeserializeOwned>(path: &Path) -> Load<(T, String)> {
+    read_json(path, MAX_DATA_FILE_BYTES)
+}
+
+#[cfg(test)]
+fn load_json_limited<T: serde::de::DeserializeOwned>(path: &Path, limit: usize) -> Load<T> {
+    match read_json(path, limit) {
+        Load::Loaded((value, _)) => Load::Loaded(value),
+        Load::Missing => Load::Missing,
+        Load::Corrupt(e) => Load::Corrupt(e),
+    }
+}
+
+#[cfg(test)]
+pub fn load(path: &Path) -> Load<Vec<Snippet>> {
     load_json_limited(path, MAX_DATA_FILE_BYTES)
 }
 
-/// Loads the snippet library from a JSON file.
-pub fn load(path: &Path) -> Load<Vec<Snippet>> {
-    load_json(path)
-}
-
-/// Loads user config (categories and theme) from JSON.
+#[cfg(test)]
 pub fn load_config(path: &Path) -> Load<Config> {
-    load_json(path)
+    load_json_limited(path, MAX_DATA_FILE_BYTES)
 }
 
 /// Moves an unreadable data file aside (appending `.corrupt` to its name) so the
@@ -132,6 +134,7 @@ pub fn load_config(path: &Path) -> Load<Config> {
 /// If a `.corrupt` backup already exists (a previous corruption), the next free
 /// name in the sequence `.corrupt.1`, `.corrupt.2`, ... is used, so an old backup
 /// is never silently overwritten.
+#[cfg(test)]
 pub fn backup_corrupt(path: &Path) -> io::Result<PathBuf> {
     let Some(name) = path.file_name() else {
         return Err(io::Error::new(
@@ -159,27 +162,6 @@ pub fn backup_corrupt(path: &Path) -> io::Result<PathBuf> {
     Ok(backup)
 }
 
-/// Removes stale `.tmp` *files* (not directories) from `dir` on startup. These
-/// are leftovers from a crashed or killed previous session. Directories are
-/// intentionally left alone because some tests depend on blocking directories
-/// named `*.tmp`.
-pub fn sweep_stale_tmp(dir: &Path) {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return;
-    };
-    for entry in entries.flatten() {
-        let name = entry.file_name();
-        if let Some(s) = name.to_str() {
-            if s.ends_with(".tmp") && entry.file_type().is_ok_and(|ft| ft.is_file()) {
-                let _ = std::fs::remove_file(entry.path());
-            }
-        }
-    }
-}
-
-/// Writes `contents` to `path` atomically: the bytes go to a temporary file in the
-/// same directory, get flushed to disk, and only then replace `path` via a rename.
-/// A crash, power loss, or full disk partway through a save can therefore never
 /// Normalizes a category name for canonical storage: trims whitespace, collapses multiple
 /// spaces into single spaces, and converts to title-case word-by-word. This ensures
 /// "  git ", "GIT", "Git", and "gIt" all round-trip to the same canonical "Git".
@@ -284,12 +266,23 @@ pub fn canonical_category(raw: &str) -> String {
     }
 }
 
+pub fn sanitize_categories(categories: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    let mut canonical: Vec<_> = categories
+        .iter()
+        .map(|c| normalize_category(c))
+        .filter(|c| !is_reserved_category(c) && seen.insert(c.to_lowercase()))
+        .collect();
+    canonical.sort();
+    canonical
+}
+
 /// User configuration: canonical category list, the selected theme, and the vault
 /// metadata backing protected snippets.
 /// Stored separately from snippets.json so that snippet data can remain stable
 /// across version upgrades; only the config file changes when features (categories, themes) evolve.
 /// Both fields use `#[serde(default)]` to handle missing fields gracefully in older config files.
-#[derive(Clone, Serialize, Deserialize, Default)]
+#[derive(Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct Config {
     #[serde(default)]
     pub categories: Vec<String>, // Sorted, deduplicated list of all known categories
@@ -708,7 +701,7 @@ mod tests {
         };
 
         let store = crate::store::Store::at(dir.clone());
-        store.save_snippets(&[snippet]).unwrap();
+        store.write_fixture(&[snippet], &Config::default()).unwrap();
         // The secret must never be written to disk in plaintext: for protected
         // snippets the SQLite `body` column is empty and the secret exists only
         // as base64 ciphertext, never as the raw string.

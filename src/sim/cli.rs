@@ -16,16 +16,25 @@ use std::path::PathBuf;
 /// Parses `--simulate <journey> [--seed N]` from argv. Returns `None` when the
 /// flag is absent (the default app path runs). Exits with an error on
 /// unrecognized flags or missing values.
-pub fn parse() -> Option<(String, u64)> {
+pub struct Options {
+    journey: String,
+    seed: u64,
+    size: [f32; 2],
+    capture_only: bool,
+}
+
+pub fn parse() -> Option<Options> {
     let mut args = std::env::args().skip(1);
     let mut journey = None;
     let mut seed = 0u64;
+    let mut size = [1000.0, 700.0];
+    let mut capture_only = false;
     while let Some(arg) = args.next() {
         if arg == "--simulate" {
-            journey = args.next().unwrap_or_else(|| {
+            journey = Some(args.next().unwrap_or_else(|| {
                 eprintln!("error: --simulate requires a journey name");
                 std::process::exit(1);
-            });
+            }));
         } else if arg == "--seed" {
             let val = args.next().unwrap_or_else(|| {
                 eprintln!("error: --seed requires a numeric value");
@@ -35,17 +44,38 @@ pub fn parse() -> Option<(String, u64)> {
                 eprintln!("error: --seed value must be a number, got '{val}'");
                 std::process::exit(1);
             });
+        } else if arg == "--min-window" {
+            size = [560.0, 400.0];
+        } else if arg == "--capture-only" {
+            capture_only = true;
         } else {
             eprintln!("error: unrecognized argument '{arg}'");
-            eprintln!("usage: copyit --simulate <journey> [--seed N]");
+            eprintln!(
+                "usage: copyit --simulate <journey> [--seed N] [--min-window] [--capture-only]"
+            );
             std::process::exit(1);
         }
     }
-    journey.map(|j| (j, seed))
+    if journey.is_none() && std::env::args_os().len() > 1 {
+        eprintln!("error: simulation options require --simulate <journey>");
+        std::process::exit(1);
+    }
+    journey.map(|journey| Options {
+        journey,
+        seed,
+        size,
+        capture_only,
+    })
 }
 
 /// Runs the named journey in a real window.
-pub fn run_headed(journey_name: String, seed: u64) -> eframe::Result<()> {
+pub fn run_headed(options: Options) -> eframe::Result<()> {
+    let Options {
+        journey: journey_name,
+        seed,
+        size,
+        capture_only,
+    } = options;
     let journey = match journey::by_name(&journey_name) {
         Some(j) => j,
         None => {
@@ -59,7 +89,7 @@ pub fn run_headed(journey_name: String, seed: u64) -> eframe::Result<()> {
     );
     let native_options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1000.0, 700.0])
+            .with_inner_size(size)
             .with_min_inner_size([560.0, 400.0])
             .with_title("CopyIt — simulation"),
         ..Default::default()
@@ -67,7 +97,7 @@ pub fn run_headed(journey_name: String, seed: u64) -> eframe::Result<()> {
     eframe::run_native(
         "CopyIt — simulation",
         native_options,
-        Box::new(move |cc| Box::new(SimDriver::new(journey, seed, &cc.egui_ctx))),
+        Box::new(move |cc| Box::new(SimDriver::new(journey, seed, &cc.egui_ctx, capture_only))),
     )
 }
 
@@ -77,26 +107,27 @@ pub struct SimDriver {
     journey: journey::Journey,
     started: bool,
     screenshot_path: Option<PathBuf>,
-    journey_result: Option<Result<(), String>>,
+    capture_only: bool,
+    frames_waiting: u16,
 }
 
 impl SimDriver {
-    pub fn new(journey: journey::Journey, seed: u64, ctx: &egui::Context) -> Self {
+    fn new(journey: journey::Journey, seed: u64, ctx: &egui::Context, capture_only: bool) -> Self {
         // The same temp-store build path as the headless suite — the isolation
         // guard enforces it, so a headed run can never touch real data.
         let run_dir = run_dir_for(journey.name, seed);
-        let _ = std::fs::remove_dir_all(&run_dir);
         let store = journey::materialize(&run_dir, &journey.fixtures)
             .expect("materialize journey fixtures");
         let sim = SimApp::build(journey.name, store, journey.persona, run_dir, seed)
             .expect("build simulated app");
-        let _ = ctx; // Visuals are applied by the harness's own context.
+        ctx.set_visuals(sim.ctx.style().visuals.clone());
         SimDriver {
             sim,
             journey,
             started: false,
             screenshot_path: None,
-            journey_result: None,
+            capture_only,
+            frames_waiting: 0,
         }
     }
 }
@@ -107,35 +138,65 @@ impl eframe::App for SimDriver {
             self.started = true;
             // Execute the whole journey headlessly through the same harness the
             // tests use; the window then shows the final app state.
-            self.journey_result =
-                Some(journey::run_into(&mut self.sim, &self.journey).map_err(|e| e.to_string()));
+            if let Err(e) = journey::run_into(&mut self.sim, &self.journey) {
+                eprintln!(
+                    "journey failed: {} (report: {})",
+                    e.message,
+                    e.report_dir.display()
+                );
+                std::process::exit(1);
+            }
+            ctx.set_visuals(self.sim.ctx.style().visuals.clone());
             self.sim.app.ui(ctx);
-            ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
-            self.screenshot_path = Some(self.sim.report.report_dir.join("screenshot-final.png"));
-            ctx.request_repaint();
+            if self.sim.app.sim_contains_open_secret() {
+                eprintln!("screenshot omitted: protected editor is open");
+                if self.capture_only {
+                    std::process::exit(1);
+                }
+            } else {
+                self.screenshot_path =
+                    Some(self.sim.report.report_dir.join("screenshot-final.png"));
+                ctx.request_repaint();
+            }
         } else {
             self.sim.app.ui(ctx);
             // Only consume the screenshot path when the Screenshot event actually
             // arrives; otherwise keep the path for the next frame.
             if let Some(path) = &self.screenshot_path {
+                self.frames_waiting += 1;
+                if self.frames_waiting == 1 {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Screenshot);
+                }
                 let events = ctx.input(|i| i.events.clone());
                 for event in events {
                     if let egui::Event::Screenshot { image, .. } = event {
                         match report::write_png(path, &image) {
-                            Ok(()) => {
-                                eprintln!("screenshot saved to {}", path.display());
-                                self.screenshot_path = None;
+                            Ok(()) => eprintln!("screenshot saved to {}", path.display()),
+                            Err(e) => {
+                                eprintln!("couldn't save screenshot: {e}");
+                                if self.capture_only {
+                                    std::process::exit(1);
+                                }
                             }
-                            Err(e) => eprintln!("couldn't save screenshot: {e}"),
                         }
+                        self.screenshot_path = None;
+                        if self.capture_only {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+                        break;
                     }
                 }
             }
-            // Propagate journey failure after the screenshot is captured (or
-            // after a few extra frames to let the screenshot arrive).
-            if let Some(Err(msg)) = &self.journey_result {
-                eprintln!("journey failed: {msg}");
-                std::process::exit(1);
+            if self.screenshot_path.is_some() {
+                if self.frames_waiting > 100 {
+                    eprintln!("couldn't capture screenshot (timed out)");
+                    if self.capture_only {
+                        std::process::exit(1);
+                    }
+                    self.screenshot_path = None;
+                } else {
+                    ctx.request_repaint_after(std::time::Duration::from_millis(30));
+                }
             }
         }
     }

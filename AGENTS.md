@@ -119,10 +119,10 @@ Tests that touch the save paths must point the app's SQLite data directory at a 
 
 The app drives its own UI headlessly: `src/sim/` wraps the real `CopyIt` UI behind a bare `egui::Context` and pumps frames through `egui::Context::run` with synthesized input events, so journeys exercise the shipped UI code — not a mock. Everything is compiled only under `cfg(any(test, feature = "sim"))`; a default build or the release binary contains none of it.
 
-- **The UI seam.** All of the UI lives in `CopyIt::ui(ctx)`, and `eframe::App::update` is a one-line delegation to it. `CopyIt::from_store(store, ctx)` is the single constructor shared by `new` (production), the tests, and the harness; unlike `new`, it never runs legacy migration.
-- **Isolation rule.** Journeys never touch the real store. The harness builds apps only via `CopyIt::from_store(Store::at(<temp>/copyit-sim/<pid>/<run>))` and never calls `Store::open` / `migrate_legacy`. `SimApp::build` refuses — before the first frame, as a runtime check — any store whose data files don't live under that per-run temp directory.
+- **The UI seam.** `CopyIt::ui(ctx)` coordinates the same toolbar, grid, editor and vault windows in both production and simulation. `CopyIt::new` resolves production paths and acquires the instance lock before initialization. `CopyIt::from_store` is only for tests and simulation and never probes locations outside the supplied store.
+- **Isolation rule.** Journeys use `Store::at(<temp>/copyit-sim/<pid>/<unique-run>)`. `SimApp::build` validates the canonical directory and fixed filenames before opening it. Each run also gets a unique report directory, even when two runs use the same seed.
 - **Determinism.** Time advances only through `RawInput.time` and all randomness comes from one seedable `StdRng`, so the same journey + persona + seed produces a byte-identical event stream; a failure reproduces by rerunning with the recorded `--seed`.
-- **`sim` feature / headed mode.** `cargo run --features sim -- --simulate <journey> [--seed N]` runs a journey against the real eframe window (local verification only — the isolation guard still applies) and writes a PNG screenshot into the report bundle.
+- **`sim` feature / headed mode.** `cargo run --features sim -- --simulate <journey> [--seed N] [--min-window] [--capture-only]` runs the deterministic journey in-process, then renders its final state in the real eframe window. `--capture-only` exits after saving the image. A protected editor is omitted from snapshots and captures.
 - **CI.** The headless suite runs serially as `cargo test --bin copyit sim_journeys -- --test-threads 1` (deterministic timing, must stay under 60 s), and `sim-report/` is uploaded as an artifact when the job fails.
 
 ## Data and storage behavior
@@ -138,13 +138,12 @@ The app drives its own UI headlessly: `src/sim/` wraps the real `CopyIt` UI behi
 - No network access and no secrets sent anywhere. Protected snippets are encrypted at rest: XChaCha20-Poly1305 AEAD under a key derived from the vault password with Argon2id. The password is never stored — a candidate password either decrypts the canary or fails, so a wrong guess (or a corrupt canary) can't unlock anything.
 - Unprotected snippets remain plaintext in the canonical SQLite database. The warning still applies: do not store sensitive credentials in *unprotected* cards — tick "Protect this snippet" instead.
 - **No password recovery.** A forgotten vault password means the protected bodies are unrecoverable, by design.
-- Documented leaks: the hint (a card's first 5 body characters, only when the body is ≥ 12 chars long) and the cleartext metadata (title/category) are visible without unlocking — keep secrets out of titles.
-- Downgrade caveat: an older CopyIt reading a file with protected cards sees empty bodies (see Data and storage behavior).
-- `storage::save` and `storage::save_config` return `io::Result<()>`; callers in `app.rs` surface failures via the `save_error: Vec<String>` field, shown as a warning banner in the top bar, instead of silently discarding them.
-- Vault passwords must be at least 8 characters (`MIN_VAULT_PASSWORD_LEN`). `VaultError::WeakPassword` is returned for shorter passwords.
-- `CopyIt::new()` acquires an instance lock (`file.try_lock()`) in the data directory. A second CopyIt instance exits immediately. `CopyIt::from_store()` does not acquire the lock (used by tests and the sim harness).
-- `storage::sweep_stale_tmp()` deletes stale `*.tmp` files in the data directory at startup to clean up after crashed writes.
-- Clipboard content is set through egui's `output_mut(|o| o.copied_text = text)`. It stays in the system clipboard until overwritten by something else.
+- Title, category, description, and the short protected-card hint are visible without unlocking. Never put secrets in metadata. Encryption does not erase older plaintext copies or backups.
+- Older JSON-only builds cannot read the canonical database.
+- `Store::save_snippets` and `Store::save_config` return errors. `CopyIt` keeps failed writes visible and offers a retry. Startup failure shows a separate blocking recovery screen and leaves existing data in place.
+- New vault passwords must be at least 8 characters (`MIN_VAULT_PASSWORD_LEN`). Existing vaults still accept the password originally used.
+- `CopyIt::new()` acquires the desktop instance lock before any initialization. A second window shows a blocking message without opening the library. On first launch `Store::initialize` also acquires `migration.lock`, shared with the native host.
+- Unprotected Copy uses egui clipboard output. Protected Copy uses the window-owned Win32 backend, checks the sequence under the clipboard lock, and tries to clear after about 30 seconds, on lock, and on normal exit. This does not cover copies made manually from the editor or clipboard history.
 
 ## Deployment / distribution
 
@@ -165,7 +164,7 @@ The app drives its own UI headlessly: `src/sim/` wraps the real `CopyIt` UI behi
 
 The UI is repainted on every mouse move, so anything done inside `update()` runs dozens of times a second. The costly work is therefore cached or skipped:
 
-- **Derived snippet text is cached.** `Derived` stores the lowercase title/body/category the search matches against, plus the collapsed one-line card preview. Rebuilding it walks the whole library, so it happens only when the library changes. A protected snippet's body never enters the cache — its `body_lower` is empty (search can't match secrets) and its preview is the masked hint, even while the vault is unlocked.
+- **Derived snippet text is cached.** `Derived` stores lowercased title, description, body and category, plus the bounded card preview. Rebuilding it walks the whole library, so it happens only when the library changes. A protected snippet's body never enters the cache — its `body_lower` is empty (search can't match secrets) and its preview is the masked hint, even while the vault is unlocked.
 - **All snippet mutations go through `CopyIt::snippets_changed()`.** It calls `rebuild_derived()` (which also bumps `generation`, invalidating the filter cache) and then `save_snippets()`. Never mutate `self.snippets` and call `save_snippets()` directly: `derived` is a parallel `Vec` indexed the same way as `snippets`, and letting it drift shows the wrong preview on a card and makes search match text that is no longer there. `card()` falls back to computing a preview if the two ever disagree, and a `debug_assert` catches it in debug builds.
 - **The visible-card list is memoized.** `take_filtered()` recomputes the filtered index list only when the search text, the category filter, or `generation` changed; otherwise it hands back the same buffer. It *takes* the buffer (leaving the cache marked invalid) so the render loop can still borrow `self` mutably, and `restore_filtered()` puts it back at the end of the frame, reusing the allocation. If you add a second `take_filtered()` in one frame, restore it — the cache is deliberately treated as invalid while checked out, so the second call recomputes rather than reporting "no snippets match".
 - **The card grid is virtualized.** `card_grid()` lays out only the rows intersecting `ui.clip_rect()`, plus one row of overscan, and reserves the height of the skipped rows above and below with `ui.add_space`, so the scrollbar and every card position are exactly what they would be if all rows were built. `grid::visible_rows()` computes that range (and falls back to "all rows" on non-finite geometry).

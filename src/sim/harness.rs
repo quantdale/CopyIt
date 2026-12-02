@@ -43,10 +43,7 @@ pub struct SimApp {
     pub store: Store,
     pub persona: Persona,
     last_output: Option<egui::FullOutput>,
-    /// The last text the app copied to the clipboard. `copied_text` in
-    /// `PlatformOutput` is per-frame output, so the harness captures it
-    /// persistently — the system clipboard does not clear when a frame ends.
-    last_clipboard: String,
+    last_frame_sensitive: bool,
     /// Shared observer for the deterministic Sim clipboard backend installed at
     /// `build` time, so protected copies (which bypass `copied_text`) are
     /// inspectable by journey assertions.
@@ -61,8 +58,17 @@ pub fn sim_root() -> PathBuf {
 
 /// The per-run store directory: `<temp>/copyit-sim/<pid>/<run>`.
 pub fn run_dir_for(name: &str, seed: u64) -> PathBuf {
-    let safe_name: String = name
-        .chars()
+    let base = sim_root().join(std::process::id().to_string());
+    std::fs::create_dir_all(&base).expect("create simulation root");
+    tempfile::Builder::new()
+        .prefix(&format!("{}-{seed}-", safe_run_name(name)))
+        .tempdir_in(base)
+        .expect("allocate isolated simulation directory")
+        .keep()
+}
+
+pub fn safe_run_name(name: &str) -> String {
+    name.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
                 c
@@ -70,10 +76,7 @@ pub fn run_dir_for(name: &str, seed: u64) -> PathBuf {
                 '-'
             }
         })
-        .collect();
-    sim_root()
-        .join(std::process::id().to_string())
-        .join(format!("{safe_name}-{seed}"))
+        .collect()
 }
 
 impl SimApp {
@@ -106,20 +109,39 @@ impl SimApp {
             }
         }
 
+        let canonical_base = base
+            .canonicalize()
+            .map_err(|e| format!("refusing invalid simulation base: {e}"))?;
+        let canonical_run = run_dir
+            .canonicalize()
+            .map_err(|e| format!("refusing invalid simulation run directory: {e}"))?;
+        let fixed = Store::at(run_dir.clone());
+        if !canonical_run.starts_with(&canonical_base)
+            || canonical_run == canonical_base
+            || store.snippets_path != fixed.snippets_path
+            || store.config_path != fixed.config_path
+        {
+            return Err("refusing store paths outside the simulation run directory".into());
+        }
+        for path in [
+            store.snippets_path.clone(),
+            store.config_path.clone(),
+            store.db_path(),
+            run_dir.join("copyit.db-wal"),
+            run_dir.join("copyit.db-shm"),
+            run_dir.join("migration.lock"),
+        ] {
+            if let Ok(meta) = std::fs::symlink_metadata(&path) {
+                if !meta.is_file() || meta.file_type().is_symlink() {
+                    return Err("refusing a non-file or indirect simulation input".into());
+                }
+            }
+        }
         let ctx = egui::Context::default();
-        // `Store` isn't `Clone`, and `CopyIt::from_store` consumes it; build the
-        // harness's and the report's copies from the (pub) paths up front.
-        let harness_store = Store {
-            snippets_path: store.snippets_path.clone(),
-            config_path: store.config_path.clone(),
-        };
-        let mut app = CopyIt::from_store(store, &ctx);
+        let mut app = CopyIt::from_store(store.clone(), &ctx);
         let rng = StdRng::seed_from_u64(seed);
-        let report = Report::new(journey, seed, run_dir.clone(), harness_store);
-        let store_for_report = Store {
-            snippets_path: report.store.snippets_path.clone(),
-            config_path: report.store.config_path.clone(),
-        };
+        let report = Report::new(journey, seed, run_dir, store.clone())
+            .map_err(|e| format!("couldn't create simulation report: {e}"))?;
         // Install a deterministic Sim clipboard so protected copies (which bypass egui's
         // `copied_text`) are observable by the journey assertions.
         let (clipboard, clipboard_handle) = crate::clipboard::SimClipboard::new();
@@ -130,10 +152,10 @@ impl SimApp {
             time_ms: 0,
             rng,
             seed,
-            store: store_for_report,
+            store,
             persona,
             last_output: None,
-            last_clipboard: String::new(),
+            last_frame_sensitive: false,
             clipboard_handle,
             report,
         })
@@ -159,11 +181,9 @@ impl SimApp {
             events,
             ..Default::default()
         };
-        let output = self.ctx.run(raw, |ctx| self.app.ui(ctx));
-        if !output.platform_output.copied_text.is_empty() {
-            self.last_clipboard = output.platform_output.copied_text.clone();
-        }
-        self.last_output = Some(output);
+        let editing_secret = self.app.sim_contains_open_secret();
+        self.last_output = Some(self.ctx.run(raw, |ctx| self.app.ui(ctx)));
+        self.last_frame_sensitive = editing_secret || self.app.sim_contains_open_secret();
     }
 
     /// Advances the virtual clock by `ms` (no wall-clock sleep) and pumps one
@@ -200,7 +220,7 @@ impl SimApp {
 
     /// Human-readable listing of everything on screen — used in failure messages.
     pub fn on_screen(&self) -> String {
-        let texts: Vec<String> = self.visible_texts().into_iter().map(|(t, _)| t).collect();
+        let texts = self.reportable_texts();
         if texts.is_empty() {
             "(nothing rendered)".to_string()
         } else {
@@ -343,6 +363,10 @@ impl SimApp {
                 Vec2::new(240.0, 22.0),
             ),
             // Editor multiline Content: below the label, tall.
+            "Description (optional)" => Rect::from_min_size(
+                Pos2::new(label.min.x + 20.0, label.bottom() + 6.0),
+                Vec2::new(260.0, 20.0),
+            ),
             "Content" => Rect::from_min_size(
                 Pos2::new(label.min.x + 40.0, label.bottom() + 6.0),
                 Vec2::new(360.0, 120.0),
@@ -442,7 +466,7 @@ impl SimApp {
         if current == text {
             Ok(())
         } else {
-            Err(format!("expected clipboard `{text}`, got `{current}`"))
+            Err("clipboard did not match the expected text".into())
         }
     }
 
@@ -615,11 +639,9 @@ impl SimApp {
     /// restart), which reloads the persisted config — used by ThemeHopper.
     pub fn rebuild(&mut self) -> Result<(), String> {
         let ctx = egui::Context::default();
-        let store = crate::store::Store {
-            snippets_path: self.store.snippets_path.clone(),
-            config_path: self.store.config_path.clone(),
-        };
-        let app = CopyIt::from_store(store, &ctx);
+        let mut app = CopyIt::from_store(self.store.clone(), &ctx);
+        self.app.lock_clipboard_for_sim();
+        std::mem::swap(&mut app.clipboard, &mut self.app.clipboard);
         self.app = app;
         self.ctx = ctx;
         self.last_output = None;
@@ -627,9 +649,17 @@ impl SimApp {
         Ok(())
     }
 
+    fn reportable_texts(&self) -> Vec<String> {
+        if self.last_frame_sensitive {
+            vec!["[protected editor snapshot omitted]".into()]
+        } else {
+            self.visible_texts().into_iter().map(|(t, _)| t).collect()
+        }
+    }
+
     /// Records the frame's snapshot and an event-log line for a step.
     pub fn record_step(&mut self, step: usize, intent: &str, target: &str) -> Result<(), String> {
-        let visible: Vec<String> = self.visible_texts().into_iter().map(|(t, _)| t).collect();
+        let visible = self.reportable_texts();
         self.report
             .write_snapshot(Snapshot { step, visible })
             .map_err(|e| format!("couldn't write snapshot: {e}"))?;

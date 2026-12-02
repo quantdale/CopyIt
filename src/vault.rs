@@ -59,6 +59,7 @@ pub enum VaultError {
     Decryption(String),
     /// Password is too short for vault creation.
     WeakPassword(String),
+    Randomness(String),
 }
 
 impl std::fmt::Display for VaultError {
@@ -69,16 +70,17 @@ impl std::fmt::Display for VaultError {
             VaultError::Encryption(e) => write!(f, "encryption failed ({e})"),
             VaultError::Decryption(e) => write!(f, "wrong password or damaged data ({e})"),
             VaultError::WeakPassword(msg) => write!(f, "{msg}"),
+            VaultError::Randomness(e) => write!(f, "secure randomness unavailable ({e})"),
         }
     }
 }
 
 impl std::error::Error for VaultError {}
 
-/// Vault metadata persisted in `config.json` under the `vault` key. Holds exactly
+/// Vault metadata persisted in the SQLite `app_config` row. Holds exactly
 /// what unlocking needs (the KDF salt) and nothing that reveals the password: the
 /// canary is just ciphertext of a fixed known string.
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct VaultMeta {
     /// Base64-encoded 16-byte Argon2id salt.
     pub salt: String,
@@ -164,11 +166,12 @@ impl Default for VaultState {
     }
 }
 
-/// Fills a `len`-byte buffer with cryptographically secure random bytes. OsRng's
-/// fill is infallible; the Result wrapper keeps every vault call fallible by shape.
+/// Fills a buffer with cryptographically secure random bytes; OS failures are surfaced.
 fn random_bytes<const N: usize>() -> Result<[u8; N], VaultError> {
     let mut buf = [0u8; N];
-    rand::rngs::OsRng.fill_bytes(&mut buf);
+    rand::rngs::OsRng
+        .try_fill_bytes(&mut buf)
+        .map_err(|e| VaultError::Randomness(e.to_string()))?;
     Ok(buf)
 }
 
@@ -267,13 +270,13 @@ pub fn masked_preview(hint: &str) -> String {
 /// the encrypted canary. Returns the `VaultMeta` to persist in `config.json` and
 /// the key to keep in memory.
 pub fn create_vault(password: &str) -> Result<(VaultMeta, [u8; KEY_LEN]), VaultError> {
-    if password.len() < MIN_VAULT_PASSWORD_LEN {
+    if password.chars().count() < MIN_VAULT_PASSWORD_LEN {
         return Err(VaultError::WeakPassword(format!(
             "Password must be at least {MIN_VAULT_PASSWORD_LEN} characters"
         )));
     }
     let salt = random_bytes::<SALT_LEN>()?;
-    let key = derive_key(password, &salt)?;
+    let key = zeroize::Zeroizing::new(derive_key(password, &salt)?);
     let (nonce, canary) = encrypt(&key, CANARY_PLAINTEXT)?;
     Ok((
         VaultMeta {
@@ -281,7 +284,7 @@ pub fn create_vault(password: &str) -> Result<(VaultMeta, [u8; KEY_LEN]), VaultE
             nonce,
             canary,
         },
-        key,
+        *key,
     ))
 }
 
@@ -290,14 +293,14 @@ pub fn create_vault(password: &str) -> Result<(VaultMeta, [u8; KEY_LEN]), VaultE
 /// the password is wrong (or the metadata is corrupt) and yields an error.
 pub fn verify_password(password: &str, meta: &VaultMeta) -> Result<[u8; KEY_LEN], VaultError> {
     let salt = decode(&meta.salt)?;
-    let key = derive_key(password, &salt)?;
-    let plaintext = decrypt(&key, &meta.nonce, &meta.canary)?;
+    let key = zeroize::Zeroizing::new(derive_key(password, &salt)?);
+    let plaintext = zeroize::Zeroizing::new(decrypt(&key, &meta.nonce, &meta.canary)?);
     if plaintext.as_slice() != CANARY_PLAINTEXT {
         return Err(VaultError::Decryption(
             "canary decrypted to unexpected plaintext".to_string(),
         ));
     }
-    Ok(key)
+    Ok(*key)
 }
 
 fn encode(bytes: &[u8]) -> String {
