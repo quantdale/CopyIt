@@ -181,11 +181,18 @@ pub fn derive_key(password: &str, salt: &[u8]) -> Result<[u8; KEY_LEN], VaultErr
     let params =
         Params::new(19 * 1024, 2, 1, None).map_err(|e| VaultError::KeyDerivation(e.to_string()))?;
     let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut out = [0u8; KEY_LEN];
-    argon
-        .hash_password_into(password.as_bytes(), salt, &mut out)
+    // Argon2's convenience method allocates but does not wipe its workspace.
+    let block_count = argon.params().block_count();
+    let mut memory = zeroize::Zeroizing::new(Vec::new());
+    memory
+        .try_reserve_exact(block_count)
         .map_err(|e| VaultError::KeyDerivation(e.to_string()))?;
-    Ok(out)
+    memory.resize(block_count, argon2::Block::default());
+    let mut out = zeroize::Zeroizing::new([0u8; KEY_LEN]);
+    argon
+        .hash_password_into_with_memory(password.as_bytes(), salt, &mut *out, memory.as_mut_slice())
+        .map_err(|e| VaultError::KeyDerivation(e.to_string()))?;
+    Ok(*out)
 }
 
 /// Encrypts `plaintext` under `key` with a fresh random nonce. Returns

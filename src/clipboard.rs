@@ -105,7 +105,7 @@ mod windows {
                 CloseClipboard, EmptyClipboard, GetClipboardSequenceNumber, OpenClipboard,
                 SetClipboardData,
             },
-            Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GMEM_MOVEABLE},
+            Memory::{GlobalAlloc, GlobalLock, GlobalUnlock, GHND},
             Ole::CF_UNICODETEXT,
         },
     };
@@ -181,7 +181,9 @@ mod windows {
             // Prepare the memory before replacing any existing clipboard content.
             let len = text.encode_utf16().count() + 1;
             let bytes = len * size_of::<u16>();
-            let data = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes) };
+            // GHND includes zero-initialization, including padding in any
+            // allocation larger than the requested UTF-16 payload.
+            let data = unsafe { GlobalAlloc(GHND, bytes) };
             if data.is_null() {
                 return Err(io::Error::last_os_error());
             }
